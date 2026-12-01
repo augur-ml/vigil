@@ -1,0 +1,76 @@
+mod VigilSnapshotTest do
+  import Vigil
+  import VigilSnapshot
+  import VigilSim
+
+  pfn spec(name: String, seasons: List(Int)): Vigil.SeriesSpec do
+    { name: name, role: Vigil.Scored, baseline: None, seasons: seasons }
+  end
+
+  pfn config(): Vigil.Config do
+    Vigil.default_config([spec("a", [7]), spec("b", []), spec("c", [])])
+  end
+
+  pfn require(r: Result(a, String)): a do
+    match r do
+      Ok(v) -> v
+      Err(e) -> panic(e)
+    end
+  end
+
+  pfn rows(seed: Int, n: Int): List(List(Option(Float))) do
+    List.map(VigilSim.correlated(seed, n, 3, 0.5), fn r -> List.map(r, fn x -> Some(x)))
+  end
+
+  pfn feed(d: Vigil.Detector, rs: List(List(Option(Float)))): (Vigil.Detector, List(Vigil.Verdict)) do
+    let (d2, out) = List.fold_left(rs, (d, Nil), fn (acc, r) -> match acc do
+      (det, vs) ->
+        let (det2, v) = Vigil.observe(det, r)
+        (det2, Cons(v, vs))
+    end)
+    (d2, List.reverse(out))
+  end
+
+  pfn round_trip_at(split: Int): Bool do
+    let all = rows(21, split + 600)
+    let (d, _) = feed(require(Vigil.new(config())), List.take(all, split))
+    let text = Json.to_string(VigilSnapshot.snapshot(d))
+    let restored = require(VigilSnapshot.restore(config(), require(Json.parse(text))))
+    let (_, a) = feed(d, List.drop(all, split))
+    let (_, b) = feed(restored, List.drop(all, split))
+    List.length(a) == List.length(b) && List.all(List.zip(a, b), fn pair -> match pair do (x, y) -> Vigil.verdict_eq(x, y) end)
+  end
+
+  test "a round trip gives identical verdicts" do
+    assert round_trip_at(1500)
+  end
+
+  test "a round trip during warm-up gives identical verdicts" do
+    assert round_trip_at(50)
+  end
+
+  test "a snapshot for a different configuration is rejected" do
+    let d = require(Vigil.new(config()))
+    let snap = VigilSnapshot.snapshot(d)
+    let renamed = Vigil.default_config([spec("a", [7]), spec("b", []), spec("x", [])])
+    let removed = Vigil.default_config([spec("a", [7]), spec("b", [])])
+    let swapped = Vigil.default_config([spec("b", []), spec("a", [7]), spec("c", [])])
+    assert Result.is_err(VigilSnapshot.restore(renamed, snap))
+    assert Result.is_err(VigilSnapshot.restore(removed, snap))
+    assert Result.is_err(VigilSnapshot.restore(swapped, snap))
+  end
+
+  test "a wrong format or version is rejected" do
+    assert Result.is_err(VigilSnapshot.restore(config(), Json.Object([("format", Json.Str("other")), ("version", Json.Number(1.0))])))
+    let d = require(Vigil.new(config()))
+    let snap = VigilSnapshot.snapshot(d)
+    let bumped = match snap do
+      Json.Object(fields) -> Json.Object(List.map(fields, fn f -> match f do
+        ("version", _) -> ("version", Json.Number(2.0))
+        other -> other
+      end))
+      other -> other
+    end
+    assert Result.is_err(VigilSnapshot.restore(config(), bumped))
+  end
+end

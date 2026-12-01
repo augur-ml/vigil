@@ -44,6 +44,7 @@ mod Vigil do
   -- The group at one step.
   type Verdict = {step: Int, group_p: Option(Float), group_flag: Bool, series: List(SeriesVerdict)}
 
+
   -- Per-series state (scored series only).
   type SeriesState = {
     smooth: Option(VigilSmoothing.State), pending: List(Float), cusum: VigilCusum.Cusum,
@@ -56,6 +57,20 @@ mod Vigil do
     config: Config, step: Int, series: List(SeriesState), cov: VigilLinalg.Matrix, cov_n: Int,
     group_window: VigilConformal.Window, group_aci: VigilConformal.Aci
   }
+
+  doc "Whether two series verdicts are identical."
+  fn series_verdict_eq(a: SeriesVerdict, b: SeriesVerdict): Bool do
+    a.name == b.name && a.value == b.value && a.expected == b.expected && a.lower == b.lower &&
+      a.upper == b.upper && a.z == b.z && a.p_value == b.p_value && a.contribution == b.contribution &&
+      a.kind == b.kind
+  end
+
+  doc "Whether two verdicts are identical."
+  fn verdict_eq(a: Vigil.Verdict, b: Vigil.Verdict): Bool do
+    a.step == b.step && a.group_p == b.group_p && a.group_flag == b.group_flag &&
+      List.length(a.series) == List.length(b.series) &&
+      List.all(List.zip(a.series, b.series), fn pair -> match pair do (x, y) -> series_verdict_eq(x, y) end)
+  end
 
   doc "The library version."
   fn version(): String do "0.1.0" end

@@ -1,0 +1,218 @@
+-- lib/vigil_snapshot.march — save a detector as JSON and restore it exactly.
+--
+--   {"format": "vigil-snapshot", "version": 1, "fingerprint": "...", "state": {...}}
+--
+-- Every Float is written with VigilFloat, so a restored detector produces the
+-- same verdicts as the original. The fingerprint names the series (roles,
+-- baselines, seasons, in order) and the window settings; `restore` refuses a
+-- snapshot taken under a different configuration.
+
+mod VigilSnapshot do
+
+  pfn format_name(): String do "vigil-snapshot" end
+  pfn format_version(): Int do 1 end
+
+  doc "The configuration fingerprint a snapshot is checked against."
+  fn fingerprint(c: Vigil.Config): String do
+    let role = fn r -> if r == Vigil.Scored do "scored" else "input" end
+    let parts = List.map(c.series, fn s ->
+      s.name ++ ":" ++ role(s.role) ++ ":" ++ Option.unwrap_or(s.baseline, "") ++ ":" ++
+        String.join(List.map(s.seasons, fn m -> int_to_string(m)), ","))
+    String.join(parts, ";") ++ "|window=" ++ int_to_string(c.window) ++ "|lag=" ++ int_to_string(c.lag)
+  end
+
+  -- ── Writing ───────────────────────────────────────────────────────────────
+
+  pfn num(n: Int): JsonValue do Json.Number(int_to_float(n)) end
+  pfn flt(x: Float): JsonValue do VigilFloat.encode(x) end
+  pfn floats(xs: List(Float)): JsonValue do Json.Array(List.map(xs, flt)) end
+  pfn farr(a: NativeFloatArr): JsonValue do floats(NativeArray.to_list_float(a)) end
+
+  pfn window_json(w: VigilConformal.Window): JsonValue do
+    Json.Object([("cap", num(w.cap)), ("next", num(w.next)), ("count", num(w.count)), ("lag", num(w.lag)),
+                 ("dnext", num(w.dnext)), ("dcount", num(w.dcount)), ("scores", farr(w.scores)), ("delay", farr(w.delay))])
+  end
+
+  pfn aci_json(a: VigilConformal.Aci): JsonValue do
+    Json.Object([("target", flt(a.target)), ("current", flt(a.current)), ("rate", flt(a.rate)),
+                 ("floor", flt(a.floor)), ("ceiling", flt(a.ceiling))])
+  end
+
+  pfn smooth_json(s: VigilSmoothing.State): JsonValue do
+    Json.Object([("level", flt(s.level)), ("trend", flt(s.trend)), ("scale", flt(s.scale)), ("t", num(s.t)),
+                 ("seasonal", Json.Array(List.map(s.seasonal, farr)))])
+  end
+
+  pfn series_json(st: Vigil.SeriesState): JsonValue do
+    Json.Object([
+      ("smooth", match st.smooth do
+        Some(s) -> smooth_json(s)
+        None -> Json.Null
+      end),
+      ("pending", floats(st.pending)),
+      ("cusum", Json.Object([("up", flt(st.cusum.up)), ("down", flt(st.cusum.down))])),
+      ("window", window_json(st.window)), ("aci", aci_json(st.aci)), ("q", flt(st.q)),
+      ("last", match st.last do
+        Some(x) -> flt(x)
+        None -> Json.Null
+      end),
+      ("same", num(st.same)), ("skip", num(st.skip))
+    ])
+  end
+
+  doc "The detector as JSON."
+  fn snapshot(d: Vigil.Detector): JsonValue do
+    Json.Object([
+      ("format", Json.Str(format_name())), ("version", num(format_version())),
+      ("fingerprint", Json.Str(fingerprint(d.config))),
+      ("state", Json.Object([
+        ("step", num(d.step)), ("cov_n", num(d.cov_n)),
+        ("cov", Json.Object([("n", num(d.cov.n)), ("data", farr(d.cov.data))])),
+        ("group_window", window_json(d.group_window)), ("group_aci", aci_json(d.group_aci)),
+        ("series", Json.Array(List.map(d.series, series_json)))
+      ]))
+    ])
+  end
+
+  -- ── Reading ───────────────────────────────────────────────────────────────
+
+  pfn field(j: JsonValue, name: String): Result(JsonValue, String) do
+    match Json.get(j, name) do
+      Some(v) -> Ok(v)
+      None -> Err("vigil snapshot: missing field " ++ name)
+    end
+  end
+
+  pfn int_of(j: JsonValue, name: String): Result(Int, String) do
+    let? v = field(j, name)
+    match v do
+      Json.Number(x) -> Ok(float_to_int(x))
+      _ -> Err("vigil snapshot: " ++ name ++ " must be a number")
+    end
+  end
+
+  pfn float_of(j: JsonValue, name: String): Result(Float, String) do
+    let? v = field(j, name)
+    VigilFloat.decode(v)
+  end
+
+  pfn float_list(v: JsonValue): Result(List(Float), String) do
+    match v do
+      Json.Array(xs) -> Result.collect(List.map(xs, VigilFloat.decode))
+      _ -> Err("vigil snapshot: expected an array of floats")
+    end
+  end
+
+  pfn farr_of(j: JsonValue, name: String): Result(NativeFloatArr, String) do
+    let? v = field(j, name)
+    let? xs = float_list(v)
+    Ok(NativeArray.from_list_float(xs))
+  end
+
+  pfn window_of(j: JsonValue): Result(VigilConformal.Window, String) do
+    let? cap = int_of(j, "cap")
+    let? next = int_of(j, "next")
+    let? count = int_of(j, "count")
+    let? lag = int_of(j, "lag")
+    let? dnext = int_of(j, "dnext")
+    let? dcount = int_of(j, "dcount")
+    let? scores = farr_of(j, "scores")
+    let? delay = farr_of(j, "delay")
+    Ok({ cap: cap, scores: scores, next: next, count: count, lag: lag, delay: delay, dnext: dnext, dcount: dcount })
+  end
+
+  pfn aci_of(j: JsonValue): Result(VigilConformal.Aci, String) do
+    let? target = float_of(j, "target")
+    let? current = float_of(j, "current")
+    let? rate = float_of(j, "rate")
+    let? floor = float_of(j, "floor")
+    let? ceiling = float_of(j, "ceiling")
+    Ok({ target: target, current: current, rate: rate, floor: floor, ceiling: ceiling })
+  end
+
+  pfn smooth_of(j: JsonValue): Result(Option(VigilSmoothing.State), String) do
+    match j do
+      Json.Null -> Ok(None)
+      _ ->
+        let? level = float_of(j, "level")
+        let? trend = float_of(j, "trend")
+        let? scale = float_of(j, "scale")
+        let? t = int_of(j, "t")
+        let? seasonal_json = field(j, "seasonal")
+        let? seasonal = match seasonal_json do
+          Json.Array(arrs) -> Result.collect(List.map(arrs, fn a -> Result.map(float_list(a), NativeArray.from_list_float)))
+          _ -> Err("vigil snapshot: seasonal must be an array")
+        end
+        Ok(Some({ level: level, trend: trend, seasonal: seasonal, scale: scale, t: t }))
+    end
+  end
+
+  pfn series_of(j: JsonValue): Result(Vigil.SeriesState, String) do
+    let? smooth_json = field(j, "smooth")
+    let? smooth = smooth_of(smooth_json)
+    let? pending_json = field(j, "pending")
+    let? pending = float_list(pending_json)
+    let? cusum_json = field(j, "cusum")
+    let? up = float_of(cusum_json, "up")
+    let? down = float_of(cusum_json, "down")
+    let? window_json = field(j, "window")
+    let? window = window_of(window_json)
+    let? aci_json = field(j, "aci")
+    let? aci = aci_of(aci_json)
+    let? q = float_of(j, "q")
+    let? last_json = field(j, "last")
+    let? last = match last_json do
+      Json.Null -> Ok(None)
+      v -> Result.map(VigilFloat.decode(v), fn x -> Some(x))
+    end
+    let? same = int_of(j, "same")
+    let? skip = int_of(j, "skip")
+    Ok({ smooth: smooth, pending: pending, cusum: { up: up, down: down }, window: window, aci: aci,
+         q: q, last: last, same: same, skip: skip })
+  end
+
+  pfn is_str(j: JsonValue, want: String): Bool do
+    match j do
+      Json.Str(s) -> s == want
+      _ -> false
+    end
+  end
+
+  pfn check_header(c: Vigil.Config, j: JsonValue): Result(Unit, String) do
+    let? format = field(j, "format")
+    let? version = int_of(j, "version")
+    let? fp = field(j, "fingerprint")
+    if not is_str(format, format_name()) do Err("vigil snapshot: not a vigil snapshot")
+    else if version != format_version() do Err("vigil snapshot: unsupported version " ++ int_to_string(version))
+    else if not is_str(fp, fingerprint(c)) do
+      Err("vigil snapshot: taken under a different configuration (series, roles, baselines, seasons, window or lag differ)")
+    else Ok(()) end end end
+  end
+
+  doc "A detector restored from `snapshot`, for the same configuration."
+  fn restore(c: Vigil.Config, j: JsonValue): Result(Vigil.Detector, String) do
+    let? ok = Vigil.validate(c)
+    let? _ = check_header(ok, j)
+    let? state = field(j, "state")
+    let? step = int_of(state, "step")
+    let? cov_n = int_of(state, "cov_n")
+    let? cov_json = field(state, "cov")
+    let? n = int_of(cov_json, "n")
+    let? data = farr_of(cov_json, "data")
+    let? gw_json = field(state, "group_window")
+    let? group_window = window_of(gw_json)
+    let? ga_json = field(state, "group_aci")
+    let? group_aci = aci_of(ga_json)
+    let? series_json = field(state, "series")
+    let? series = match series_json do
+      Json.Array(xs) -> Result.collect(List.map(xs, series_of))
+      _ -> Err("vigil snapshot: series must be an array")
+    end
+    let scored = List.length(List.filter(ok.series, fn s -> s.role == Vigil.Scored))
+    if List.length(series) != scored || n != scored do Err("vigil snapshot: series count does not match the configuration")
+    else
+      Ok({ config: ok, step: step, series: series, cov: { n: n, data: data }, cov_n: cov_n,
+           group_window: group_window, group_aci: group_aci })
+    end
+  end
+end
