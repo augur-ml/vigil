@@ -1,0 +1,90 @@
+-- lib/vigil_linalg.march — small dense matrices for the group stage.
+--
+-- Matrices are n x n, row-major, in a NativeFloatArr (64-bit floats). Groups hold up to
+-- about 50 series, so a fresh Cholesky factorization per step is cheap.
+
+mod VigilLinalg do
+
+  -- An n x n matrix, row-major.
+  type Matrix = {n: Int, data: NativeFloatArr}
+
+  pfn tabulate(n: Int, f: Int -> Int -> Float): Matrix do
+    { n: n, data: NativeArray.from_list_float(List.map(List.range(0, n * n), fn idx -> f(int_div(idx, n), int_mod(idx, n)))) }
+  end
+
+  doc "The n x n zero matrix."
+  fn zeros(n: Int): Matrix do tabulate(n, fn (_, _) -> 0.0) end
+
+  doc "Entry (i, j)."
+  fn get(m: Matrix, i: Int, j: Int): Float do NativeArray.get_float(m.data, i * m.n + j) end
+
+  doc "(1 - rate) * cov + rate * z z^T: an exponentially weighted covariance update."
+  fn ew_update(cov: Matrix, z: List(Float), rate: Float): Matrix do
+    let zs = NativeArray.from_list_float(z)
+    tabulate(cov.n, fn (i, j) -> (1.0 - rate) * get(cov, i, j) + rate * NativeArray.get_float(zs, i) * NativeArray.get_float(zs, j))
+  end
+
+  doc "(1 - delta) * cov + delta * diag(cov) + ridge * I: shrink toward the diagonal."
+  fn shrink(cov: Matrix, delta: Float, ridge: Float): Matrix do
+    tabulate(cov.n, fn (i, j) ->
+      if i == j do get(cov, i, j) + ridge else (1.0 - delta) * get(cov, i, j) end)
+  end
+
+  doc "The principal submatrix on the given rows and columns, in order."
+  fn select(m: Matrix, idx: List(Int)): Matrix do
+    let ix = NativeArray.from_list_int(idx)
+    tabulate(List.length(idx), fn (i, j) -> get(m, NativeArray.get_int(ix, i), NativeArray.get_int(ix, j)))
+  end
+
+  pfn dot_rows(l: NativeFloatArr, n: Int, i: Int, j: Int, k: Int, acc: Float): Float do
+    if k >= j do acc
+    else dot_rows(l, n, i, j, k + 1, acc + NativeArray.get_float(l, i * n + k) * NativeArray.get_float(l, j * n + k)) end
+  end
+
+  pfn chol_entry(m: Matrix, l: NativeFloatArr, i: Int, j: Int): Result(NativeFloatArr, String) do
+    let n = m.n
+    if i >= n do Ok(l)
+    else if j > i do chol_entry(m, l, i + 1, 0)
+    else
+      let s = get(m, i, j) - dot_rows(l, n, i, j, 0, 0.0)
+      if i == j do
+        if s > 0.0 && not float_is_nan(s) do chol_entry(m, NativeArray.set_float(l, i * n + i, Math.sqrt(s)), i, j + 1)
+        else Err("vigil: matrix is not positive definite") end
+      else
+        chol_entry(m, NativeArray.set_float(l, i * n + j, s / NativeArray.get_float(l, j * n + j)), i, j + 1)
+      end
+    end end
+  end
+
+  doc "The lower-triangular L with L L^T = m, or Err if m is not positive definite."
+  fn cholesky(m: Matrix): Result(Matrix, String) do
+    let start = zeros(m.n)
+    match chol_entry(m, start.data, 0, 0) do
+      Ok(l) -> Ok({ n: m.n, data: l })
+      Err(e) -> Err(e)
+    end
+  end
+
+  pfn forward(l: Matrix, b: NativeFloatArr, y: NativeFloatArr, i: Int): NativeFloatArr do
+    if i >= l.n do y
+    else
+      let s = List.fold_left(List.range(0, i), NativeArray.get_float(b, i), fn (acc, k) -> acc - get(l, i, k) * NativeArray.get_float(y, k))
+      forward(l, b, NativeArray.set_float(y, i, s / get(l, i, i)), i + 1)
+    end
+  end
+
+  pfn backward(l: Matrix, y: NativeFloatArr, x: NativeFloatArr, i: Int): NativeFloatArr do
+    if i < 0 do x
+    else
+      let s = List.fold_left(List.range(i + 1, l.n), NativeArray.get_float(y, i), fn (acc, k) -> acc - get(l, k, i) * NativeArray.get_float(x, k))
+      backward(l, y, NativeArray.set_float(x, i, s / get(l, i, i)), i - 1)
+    end
+  end
+
+  doc "Given L from `cholesky`, the x with (L L^T) x = b."
+  fn solve_spd(l: Matrix, b: List(Float)): List(Float) do
+    let zero = NativeArray.from_list_float(List.map(List.range(0, l.n), fn _ -> 0.0))
+    let y = forward(l, NativeArray.from_list_float(b), zero, 0)
+    NativeArray.to_list_float(backward(l, y, zero, l.n - 1))
+  end
+end

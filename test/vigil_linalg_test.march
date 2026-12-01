@@ -1,0 +1,54 @@
+mod VigilLinalgTest do
+  import VigilLinalg
+
+  pfn near(a: Float, b: Float, tol: Float): Bool do float_abs(a - b) <= tol end
+
+  pfn matrix(n: Int, entries: List(Float)): VigilLinalg.Matrix do
+    { n: n, data: NativeArray.from_list_float(entries) }
+  end
+
+  pfn entries(m: VigilLinalg.Matrix): List(Float) do NativeArray.to_list_float(m.data) end
+
+  pfn all_near(xs: List(Float), ys: List(Float), tol: Float): Bool do
+    List.length(xs) == List.length(ys) &&
+      List.all(List.zip(xs, ys), fn pair -> match pair do (a, b) -> near(a, b, tol) end)
+  end
+
+  test "cholesky of a 2x2" do
+    match VigilLinalg.cholesky(matrix(2, [4.0, 2.0, 2.0, 3.0])) do
+      Ok(l) -> assert all_near(entries(l), [2.0, 0.0, 1.0, Math.sqrt(2.0)], 1.0e-12)
+      Err(_) -> assert false
+    end
+  end
+
+  test "solve_spd solves a 3x3 system" do
+    let a = matrix(3, [4.0, 1.0, 0.5, 1.0, 3.0, 0.25, 0.5, 0.25, 2.0])
+    match VigilLinalg.cholesky(a) do
+      Ok(l) ->
+        let x = VigilLinalg.solve_spd(l, [1.0, 2.0, 3.0])
+        let row = fn i -> List.fold_left(List.range(0, 3), 0.0, fn (acc, j) ->
+          acc + VigilLinalg.get(a, i, j) * unwrap(List.nth_opt(x, j)))
+        assert near(row(0), 1.0, 1.0e-10) && near(row(1), 2.0, 1.0e-10) && near(row(2), 3.0, 1.0e-10)
+      Err(_) -> assert false
+    end
+  end
+
+  test "cholesky rejects a matrix that is not positive definite" do
+    assert Result.is_err(VigilLinalg.cholesky(matrix(2, [1.0, 2.0, 2.0, 1.0])))
+  end
+
+  test "ew_update and shrink" do
+    let c = VigilLinalg.ew_update(VigilLinalg.zeros(2), [1.0, 2.0], 0.5)
+    assert all_near(entries(c), [0.5, 1.0, 1.0, 2.0], 1.0e-15)
+    let s = VigilLinalg.shrink(matrix(2, [2.0, 1.0, 1.0, 2.0]), 0.5, 0.0)
+    assert all_near(entries(s), [2.0, 0.5, 0.5, 2.0], 1.0e-15)
+    let r = VigilLinalg.shrink(matrix(2, [2.0, 1.0, 1.0, 2.0]), 0.0, 0.25)
+    assert all_near(entries(r), [2.25, 1.0, 1.0, 2.25], 1.0e-15)
+  end
+
+  test "select takes a principal submatrix" do
+    let m = matrix(3, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0])
+    let s = VigilLinalg.select(m, [0, 2])
+    assert s.n == 2 && all_near(entries(s), [1.0, 3.0, 7.0, 9.0], 0.0)
+  end
+end
