@@ -1,0 +1,71 @@
+-- lib/vigil_conformal.march — conformal p-values over a rolling window.
+--
+-- A score's p-value is the share of recent scores at least as large,
+-- counting the score itself: (1 + #{s >= score}) / (count + 1). If scores are
+-- exchangeable, flagging at p <= alpha flags a fraction alpha of normal
+-- points. Adaptive conformal inference (Gibbs and Candès 2021) nudges the
+-- working threshold after each step so the realized rate tracks the target
+-- when the data drifts.
+
+mod VigilConformal do
+
+  -- A ring buffer of the most recent `cap` scores.
+  type Window = {cap: Int, scores: NativeFloatArr, next: Int, count: Int}
+
+  -- The working threshold: `current` moves toward keeping the flag rate at `target`.
+  type Aci = {target: Float, current: Float, rate: Float, floor: Float}
+
+  doc "An empty window holding up to `cap` scores."
+  fn empty(cap: {Int | _ > 0}): Window do
+    { cap: cap, scores: NativeArray.make_float(cap, 0.0), next: 0, count: 0 }
+  end
+
+  doc "Add a score, dropping the oldest when full."
+  fn push(w: Window, score: Float): Window do
+    { cap: w.cap, scores: NativeArray.set_float(w.scores, w.next, score),
+      next: int_mod(w.next + 1, w.cap), count: Math.min_int(w.count + 1, w.cap) }
+  end
+
+  doc "The stored scores, in no particular order."
+  fn values(w: Window): List(Float) do
+    List.map(List.range(0, w.count), fn i -> NativeArray.get_float(w.scores, i))
+  end
+
+  pfn count_at_least(w: Window, score: Float, i: Int, acc: Int): Int do
+    if i >= w.count do acc
+    else
+      let hit = if NativeArray.get_float(w.scores, i) >= score do 1 else 0 end
+      count_at_least(w, score, i + 1, acc + hit)
+    end
+  end
+
+  doc "(1 + number of stored scores >= score) / (count + 1)."
+  fn p_value(w: Window, score: Float): Float do
+    int_to_float(1 + count_at_least(w, score, 0, 0)) / int_to_float(w.count + 1)
+  end
+
+  doc """
+  The smallest stored score q with at least a `level` share of stored scores
+  <= q. Infinity for an empty window.
+  """
+  fn quantile(w: Window, level: Float): Float do
+    if w.count == 0 do float_infinity()
+    else
+      let sorted = NativeArray.from_list_float(List.sort_by(values(w), fn (a, b) -> a < b))
+      let idx = Math.max_int(0, Math.min_int(w.count - 1, float_ceil(level * int_to_float(w.count)) - 1))
+      NativeArray.get_float(sorted, idx)
+    end
+  end
+
+  doc "A threshold starting at `target`, moving by `rate`, kept within [floor, 0.5]."
+  fn aci_new(target: Float, rate: Float, floor: Float): Aci do
+    { target: target, current: target, rate: rate, floor: floor }
+  end
+
+  doc "Update the threshold after a step that was (or was not) flagged."
+  fn aci_step(a: Aci, flagged: Bool): Aci do
+    let miss = if flagged do 1.0 else 0.0 end
+    let next = a.current + a.rate * (a.target - miss)
+    { a with current: Math.max_float(a.floor, Math.min_float(0.5, next)) }
+  end
+end

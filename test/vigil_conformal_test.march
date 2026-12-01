@@ -1,0 +1,68 @@
+mod VigilConformalTest do
+  needs IO.Clock
+  needs IO.Process
+  import VigilConformal
+
+  pfn filled(cap: {Int | _ > 0}, xs: List(Float)): VigilConformal.Window do
+    List.fold_left(xs, VigilConformal.empty(cap), fn (w, x) -> VigilConformal.push(w, x))
+  end
+
+  pfn sorted(xs: List(Float)): List(Float) do
+    List.sort_by(xs, fn (a, b) -> a < b)
+  end
+
+  pfn lcg(x: Int): Int do int_mod(1103515245 * x + 12345, 2147483648) end
+
+  pfn uniforms(seed: Int, n: Int): List(Float) do
+    let (_, out) = List.fold_left(List.range(0, n), (seed, Nil), fn (acc, _) -> match acc do
+      (x, xs) ->
+        let x2 = lcg(x)
+        (x2, Cons(int_to_float(x2) / 2147483648.0, xs))
+    end)
+    List.reverse(out)
+  end
+
+  test "p-values count stored scores at least as large" do
+    let w = filled(10, [1.0, 2.0, 3.0, 4.0])
+    assert VigilConformal.p_value(w, 3.0) == 3.0 / 5.0
+    assert VigilConformal.p_value(w, 10.0) == 1.0 / 5.0
+    assert VigilConformal.p_value(w, 0.0) == 5.0 / 5.0
+  end
+
+  test "the window keeps the most recent scores" do
+    let w = filled(5, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    assert w.count == 5
+    assert sorted(VigilConformal.values(w)) == [3.0, 4.0, 5.0, 6.0, 7.0]
+  end
+
+  test "quantile of stored scores" do
+    let w = filled(20, [5.0, 1.0, 9.0, 3.0, 7.0, 2.0, 10.0, 4.0, 8.0, 6.0])
+    assert VigilConformal.quantile(w, 0.9) == 9.0
+    assert VigilConformal.quantile(w, 1.0) == 10.0
+    assert VigilConformal.quantile(w, 0.0) == 1.0
+  end
+
+  test "property: uniform scores flag at the target rate" do
+    let xs = uniforms(42, 5000)
+    let start = filled(1000, List.take(xs, 1000))
+    let (_, flags) = List.fold_left(List.drop(xs, 1000), (start, 0), fn (acc, x) -> match acc do
+      (w, n) ->
+        let hit = if VigilConformal.p_value(w, x) <= 0.05 do 1 else 0 end
+        (VigilConformal.push(w, x), n + hit)
+    end)
+    let rate = int_to_float(flags) / 4000.0
+    assert rate >= 0.035 && rate <= 0.065
+  end
+
+  test "ACI raises its threshold after misses and lowers it after flags, within bounds" do
+    let a = VigilConformal.aci_new(0.01, 0.005, 0.001)
+    let up = VigilConformal.aci_step(a, false)
+    assert up.current > a.current
+    let down = VigilConformal.aci_step(a, true)
+    assert down.current < a.current
+    let floored = List.fold_left(List.range(0, 1000), a, fn (acc, _) -> VigilConformal.aci_step(acc, true))
+    assert floored.current == 0.001
+    let capped = List.fold_left(List.range(0, 100000), a, fn (acc, _) -> VigilConformal.aci_step(acc, false))
+    assert capped.current == 0.5
+  end
+end
