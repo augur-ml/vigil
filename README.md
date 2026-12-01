@@ -16,7 +16,7 @@ shows.
 
 ```toml
 [deps]
-vigil = { registry = "forge", version = "0.1.0" }
+vigil = { registry = "forge", version = "0.1.1" }
 ```
 
 Requires March 0.8.0 or later. Browser builds need a March with
@@ -122,6 +122,9 @@ can produce; `Vigil.validate` rejects smaller values.
   errors look like current ones; adaptive inference corrects slow drift.
 - **Groups up to about 50 series.** The group stage factors a k×k matrix
   each step.
+- **Constant memory.** A detector's state does not grow with the number of
+  steps; `scripts/leak_check.sh` checks this for compiled builds (0.1.0
+  leaked about 4 KB per step with 26 series).
 - **WebAssembly:** an `Int` held in a tuple or list is pointer-width on
   wasm32, so keep such values below 2^30. Vigil's own integers stay far
   below that.
@@ -129,7 +132,8 @@ can produce; `Vigil.validate` rejects smaller values.
 ## Development
 
 ```sh
-forge test                               # 55 tests, including calibration properties
+forge test                               # 56 tests, including calibration properties
+scripts/leak_check.sh                    # compiled peak memory stays flat over 250,000 steps
 uv run --python 3.11 scripts/hw_reference.py > test/hw_fixture.march   # regenerate the statsmodels reference
 scripts/wasm_smoke.sh                    # identical results interpreted, native and wasm32
 ```

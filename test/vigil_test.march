@@ -103,6 +103,19 @@ mod VigilTest do
     assert count_flags(vs, 1200, 1250, 0) <= 2
   end
 
+  test "contributions line up with the series, and a missing series contributes 0.0" do
+    let rows = edit_range(present(VigilSim.correlated(3, 1700, 4, 0.3)), 1000, 1200, 1, fn _ -> None)
+    let vs = run(Vigil.default_config(names(4)), rows)
+    assert List.all(List.range(1000, 1200), fn i ->
+      let v = unwrap(List.nth_opt(vs, i))
+      let cs = List.map(v.series, fn s -> s.contribution)
+      List.length(cs) == 4 && unwrap(List.nth_opt(cs, 1)) == 0.0 &&
+        List.length(List.filter(cs, fn x -> x != 0.0)) == 3)
+    assert List.all(List.range(1300, 1400), fn i ->
+      let v = unwrap(List.nth_opt(vs, i))
+      List.all(v.series, fn s -> s.contribution != 0.0))
+  end
+
   test "non-finite input is a gap and does not move the state" do
     let rows0 = edit(present(VigilSim.correlated(4, 1000, 3, 0.3)), 700, 0, fn _ -> Some(float_nan()))
     let rows = edit(rows0, 701, 0, fn _ -> Some(float_infinity()))

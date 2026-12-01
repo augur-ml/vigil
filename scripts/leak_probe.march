@@ -1,0 +1,37 @@
+-- scripts/leak_probe.march — feeds a detector N steps and prints its group
+-- flag count. scripts/leak_check.sh runs it at two lengths and compares the
+-- peak resident memory, which must not grow with the number of steps.
+
+mod LeakProbe do
+  needs IO.Console
+  needs IO.Process
+
+  -- Smooth seasonal rows; series 0 goes missing every 7th step so gaps and
+  -- partial group scores are exercised too.
+  pfn row(k: Int, t: Int): List(Option(Float)) do
+    List.map(List.range(0, k), fn i ->
+      if i == 0 && int_mod(t, 7) == 0 do None
+      else Some(100.0 + Math.sin(int_to_float(t * 7 + i * 13)) * 5.0) end)
+  end
+
+  pfn go(d: Vigil.Detector, k: Int, t: Int, n: Int, flags: Int): Int do
+    if t >= n do flags
+    else
+      let (d2, v) = Vigil.observe(d, row(k, t))
+      go(d2, k, t + 1, n, if v.group_flag do flags + 1 else flags end)
+    end
+  end
+
+  fn main(): Unit needs IO.Console, IO.Process do
+    let n = match Authority.must(System.argv()) do
+      Cons(_, Cons(s, _)) -> Option.unwrap_or(string_to_int(s), 1000)
+      _ -> 1000
+    end
+    let specs = List.map(List.range(0, 4), fn i ->
+      { name: "s" ++ int_to_string(i), role: Vigil.Scored, baseline: None, seasons: [24] })
+    match Vigil.new(Vigil.default_config(specs)) do
+      Ok(d) -> Authority.must(println(int_to_string(go(d, 4, 0, n, 0))))
+      Err(e) -> Authority.must(println(e))
+    end
+  end
+end

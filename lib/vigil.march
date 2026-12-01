@@ -75,7 +75,7 @@ mod Vigil do
   end
 
   doc "The library version."
-  fn version(): String do "0.1.0" end
+  fn version(): String do "0.1.1" end
 
   -- ── Configuration ─────────────────────────────────────────────────────────
 
@@ -336,6 +336,24 @@ mod Vigil do
     end
   end
 
+  -- Contributions by series index: the next part for each present error, 0.0
+  -- for the rest. Compiled March 0.8.0 leaks 32 bytes per match of a nested
+  -- pattern like `Some((_, v))` on a freshly built Option holding a tuple with
+  -- a Float, so Vigil never matches that shape: bind the payload, then
+  -- destructure it in its own match.
+  pfn spread(zs: List(Option(Float)), parts: List(Float)): List(Float) do
+    match zs do
+      Nil -> Nil
+      Cons(z, rest) ->
+        if Option.is_some(z) do
+          match parts do
+            Cons(v, more) -> Cons(v, spread(rest, more))
+            Nil -> Cons(0.0, spread(rest, Nil))
+          end
+        else Cons(0.0, spread(rest, parts)) end
+    end
+  end
+
   -- Group score from the present errors: (score, contributions by series index), or None.
   pfn group_score(d: Detector, zs: List(Option(Float))): Option((Float, List(Float))) do
     let present = List.filter_map(List.enumerate(zs), fn pair -> match pair do
@@ -355,11 +373,7 @@ mod Vigil do
           let x = VigilLinalg.solve_spd(l, zp)
           let parts = List.map(List.zip(zp, x), fn p -> match p do (a, b) -> a * b end)
           let d2 = List.fold_left(parts, 0.0, fn (a, v) -> a + v)
-          let by_index = List.map(List.range(0, List.length(zs)), fn i ->
-            match List.find(List.zip(idx, parts), fn p -> match p do (j, _) -> j == i end) do
-              Some((_, v)) -> v
-              None -> 0.0
-            end)
+          let by_index = spread(zs, parts)
           Some(((d2 - int_to_float(m)) / Math.sqrt(2.0 * int_to_float(m)), by_index))
       end
     end
@@ -384,11 +398,13 @@ mod Vigil do
     let scored_group = group_score(d, zs)
     let group_ready = ready(c, d.group_window)
     let (group_p, group_flag, parts) = match scored_group do
-      Some((g, parts)) ->
-        if group_ready do
-          let gp = VigilConformal.p_value(d.group_window, g)
-          (Some(gp), gp <= d.group_aci.current, parts)
-        else (None, false, parts) end
+      Some(scored_pair) -> match scored_pair do
+        (g, parts) ->
+          if group_ready do
+            let gp = VigilConformal.p_value(d.group_window, g)
+            (Some(gp), gp <= d.group_aci.current, parts)
+          else (None, false, parts) end
+      end
       None -> (None, false, List.map(zs, fn _ -> 0.0))
     end
     let verdicts = List.map(List.zip(steps, parts), fn p -> match p do
@@ -407,7 +423,9 @@ mod Vigil do
     let cov = if learn do VigilLinalg.ew_update_present(d.cov, zs_cov, c.cov_rate) else d.cov end
     let cov_n = if learn do d.cov_n + 1 else d.cov_n end
     let group_window = match scored_group do
-      Some((g, _)) -> VigilConformal.push(d.group_window, g)
+      Some(scored_pair) -> match scored_pair do
+        (g, _) -> VigilConformal.push(d.group_window, g)
+      end
       None -> d.group_window
     end
     let group_aci = match group_p do
