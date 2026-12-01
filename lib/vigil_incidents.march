@@ -1,0 +1,95 @@
+-- lib/vigil_incidents.march — merge per-step verdicts into incidents.
+--
+-- A step is flagged when any series is High, Low, Shift or Stuck, or the
+-- group is flagged. Flagged steps separated by at most `max_gap` unflagged
+-- steps form one incident; incidents shorter than `min_duration` steps are
+-- dropped.
+
+mod VigilIncidents do
+
+  -- One incident: its steps, the series involved, the smallest p-value seen,
+  -- the kinds seen (in order of first appearance), and whether the group flagged.
+  type Incident = {start: Int, finish: Int, series: List(String), min_p: Float, kinds: List(Vigil.Kind), group: Bool}
+
+  ptype Open = Open(Int, Int, List(String), List(Vigil.Kind), Float, Bool, List((String, Float)))
+
+  pfn counts(k: Vigil.Kind): Bool do
+    k == Vigil.High || k == Vigil.Low || k == Vigil.Shift || k == Vigil.Stuck
+  end
+
+  pfn add_kinds(kinds: List(Vigil.Kind), new: List(Vigil.Kind)): List(Vigil.Kind) do
+    List.fold_left(new, kinds, fn (acc, k) -> if List.member(acc, k) do acc else List.append(acc, [k]) end)
+  end
+
+  pfn add_contrib(acc: List((String, Float)), name: String, v: Float): List((String, Float)) do
+    match List.find(acc, fn p -> match p do (n, _) -> n == name end) do
+      Some(_) -> List.map(acc, fn p -> match p do (n, x) -> if n == name do (n, x + v) else (n, x) end end)
+      None -> List.append(acc, [(name, v)])
+    end
+  end
+
+  pfn step_min_p(v: Vigil.Verdict, flagged: List(Vigil.SeriesVerdict)): Float do
+    let series_p = List.fold_left(flagged, 1.0, fn (m, s) -> Math.min_float(m, Option.unwrap_or(s.p_value, 1.0)))
+    if v.group_flag do Math.min_float(series_p, Option.unwrap_or(v.group_p, 1.0)) else series_p end
+  end
+
+  pfn absorb(o: Open, v: Vigil.Verdict, flagged: List(Vigil.SeriesVerdict)): Open do
+    match o do
+      Open(start, _, names, kinds, min_p, group, contrib) ->
+        let contrib2 = if v.group_flag do
+          List.fold_left(v.series, contrib, fn (acc, s) -> add_contrib(acc, s.name, float_abs(s.contribution)))
+        else contrib end
+        Open(start, v.step, List.append(names, List.map(flagged, fn s -> s.name)),
+             add_kinds(kinds, List.map(flagged, fn s -> s.kind)),
+             Math.min_float(min_p, step_min_p(v, flagged)), group || v.group_flag, contrib2)
+    end
+  end
+
+  pfn sorted_names(names: List(String)): List(String) do
+    List.dedup(List.sort_by(names, fn (a, b) -> a < b))
+  end
+
+  pfn close(o: Open, min_duration: Int): Option(Incident) do
+    match o do
+      Open(start, finish, names, kinds, min_p, group, contrib) ->
+        if finish - start + 1 < min_duration do None
+        else
+          let series = if List.is_empty(names) do
+            let top = List.take(List.sort_by(contrib, fn (a, b) -> match (a, b) do ((_, x), (_, y)) -> x > y end), 2)
+            sorted_names(List.map(top, fn p -> match p do (n, _) -> n end))
+          else sorted_names(names) end
+          Some({ start: start, finish: finish, series: series, min_p: min_p, kinds: kinds, group: group })
+        end
+    end
+  end
+
+  pfn emit(o: Open, min_duration: Int, out: List(Incident)): List(Incident) do
+    match close(o, min_duration) do
+      Some(i) -> Cons(i, out)
+      None -> out
+    end
+  end
+
+  doc "Merge verdicts into incidents, oldest first."
+  fn merge(verdicts: List(Vigil.Verdict), max_gap: Int, min_duration: Int): List(Incident) do
+    let (open, done) = List.fold_left(verdicts, (None, Nil), fn (acc, v) -> match acc do
+      (current, out) ->
+        let flagged = List.filter(v.series, fn s -> counts(s.kind))
+        if List.is_empty(flagged) && not v.group_flag do (current, out)
+        else match current do
+          Some(Open(_, last, _, _, _, _, _) as o) ->
+            if v.step - last - 1 <= max_gap do (Some(absorb(o, v, flagged)), out)
+            else
+              let fresh = absorb(Open(v.step, v.step, Nil, Nil, 1.0, false, Nil), v, flagged)
+              (Some(fresh), emit(o, min_duration, out))
+            end
+          None -> (Some(absorb(Open(v.step, v.step, Nil, Nil, 1.0, false, Nil), v, flagged)), out)
+        end end
+    end)
+    let all = match open do
+      Some(o) -> emit(o, min_duration, done)
+      None -> done
+    end
+    List.reverse(all)
+  end
+end

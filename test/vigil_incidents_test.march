@@ -1,0 +1,55 @@
+mod VigilIncidentsTest do
+  import Vigil
+  import VigilIncidents
+
+  pfn sv(name: String, kind: Vigil.Kind, p: Float, contribution: Float): Vigil.SeriesVerdict do
+    { name: name, value: Some(0.0), expected: 0.0, lower: 0.0, upper: 0.0, z: 0.0,
+      p_value: Some(p), contribution: contribution, kind: kind }
+  end
+
+  -- Steps 0..n-1; series "a" is High at the listed steps.
+  pfn series_flags(n: Int, at: List(Int)): List(Vigil.Verdict) do
+    List.map(List.range(0, n), fn i ->
+      let flagged = List.member(at, i)
+      { step: i, group_p: Some(0.5), group_flag: false,
+        series: [sv("a", if flagged do Vigil.High else Vigil.Normal end, if flagged do 0.001 else 0.5 end, 0.0),
+                 sv("b", Vigil.Normal, 0.5, 0.0)] })
+  end
+
+  test "flags within max_gap join one incident" do
+    let incs = VigilIncidents.merge(series_flags(20, [5, 6, 9]), 2, 1)
+    assert List.length(incs) == 1
+    match incs do
+      Cons(i, Nil) ->
+        assert i.start == 5 && i.finish == 9 && i.series == ["a"] && i.min_p == 0.001
+        assert i.kinds == [Vigil.High] && not i.group
+      _ -> assert false
+    end
+  end
+
+  test "a larger gap splits incidents" do
+    let incs = VigilIncidents.merge(series_flags(20, [5, 6, 9]), 1, 1)
+    assert List.map(incs, fn i -> (i.start, i.finish)) == [(5, 6), (9, 9)]
+  end
+
+  test "short incidents are dropped" do
+    assert List.is_empty(VigilIncidents.merge(series_flags(20, [5, 6]), 1, 3))
+    assert List.length(VigilIncidents.merge(series_flags(20, [5, 6]), 1, 2)) == 1
+  end
+
+  test "an incident still open at the end is kept" do
+    let incs = VigilIncidents.merge(series_flags(10, [8, 9]), 1, 1)
+    assert List.map(incs, fn i -> (i.start, i.finish)) == [(8, 9)]
+  end
+
+  test "a group-only incident names the two largest contributors" do
+    let vs = List.map(List.range(0, 10), fn i ->
+      let flagged = i == 4
+      { step: i, group_p: Some(if flagged do 0.002 else 0.5 end), group_flag: flagged,
+        series: [sv("a", Vigil.Normal, 0.5, 0.1), sv("b", Vigil.Normal, 0.5, 5.0), sv("c", Vigil.Normal, 0.5, 3.0)] })
+    match VigilIncidents.merge(vs, 1, 1) do
+      Cons(i, Nil) -> assert i.group && i.series == ["b", "c"] && i.min_p == 0.002 && i.kinds == []
+      _ -> assert false
+    end
+  end
+end
