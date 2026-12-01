@@ -52,12 +52,15 @@ missing). `Vigil.observe` is pure: keep the detector it returns.
   daily cycle, `[24, 168]` for daily and weekly).
 - **Kinds:** `Normal`, `High`, `Low`, `Shift` (a sustained level change),
   `Stuck` (the same value 30 times), `Gap` (missing or non-finite), and
-  `WarmingUp` (not enough history yet).
+  `WarmingUp` (not enough history yet, or not yet enough scores to resolve
+  `alpha`; a series never reports `Normal` while it could not have flagged).
 - **Incidents:** `VigilIncidents.merge(verdicts, max_gap, min_duration)`
   turns runs of flagged steps into incidents with the series involved.
 - **Snapshots:** `VigilSnapshot.snapshot(detector)` returns JSON;
   `VigilSnapshot.restore(config, json)` rebuilds it exactly (same verdicts
-  afterwards), and refuses a snapshot taken under a different configuration.
+  afterwards). It refuses a snapshot taken for different series, seasons,
+  window or lag; other settings may change, and the restored thresholds
+  follow the new `alpha`.
 
 ## How it works
 
@@ -76,10 +79,15 @@ missing). `Vigil.observe` is pure: keep the detector it returns.
 4. **Adaptive conformal inference** (Gibbs and Candès 2021) nudges each
    threshold so the realized rate tracks `alpha` as data drifts, within
    `[alpha/4, 4*alpha]` so a long anomaly cannot switch detection off.
-5. **CUSUM** (Page 1954) catches sustained shifts; simple rules catch stuck
-   values and gaps.
+5. **CUSUM** (Page 1954) catches sustained shifts. Its statistic is
+   calibrated conformally too and counts against the same threshold, so
+   autocorrelated errors cannot turn shift alarms into a second stream of
+   false flags. Simple rules catch stuck values and gaps.
 
-Calibration windows take every score, but each score waits `lag` steps
+Model state learns only from unsuspicious data: a flagged series coasts,
+and the group covariance skips steps whose group p-value is below
+`4 * alpha` and series that are flagged, stuck or warming up. Calibration
+windows, by contrast, take every score, but each score waits `lag` steps
 before it joins the window. An anomaly is therefore judged against what came
 before it and cannot raise the bar for itself until it has lasted `lag`
 steps; after that it is treated as the new normal.
@@ -121,7 +129,7 @@ can produce; `Vigil.validate` rejects smaller values.
 ## Development
 
 ```sh
-forge test                               # 48 tests, including calibration properties
+forge test                               # 55 tests, including calibration properties
 uv run --python 3.11 scripts/hw_reference.py > test/hw_fixture.march   # regenerate the statsmodels reference
 scripts/wasm_smoke.sh                    # identical results interpreted, native and wasm32
 ```

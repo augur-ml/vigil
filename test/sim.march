@@ -49,4 +49,15 @@ mod VigilSim do
   fn correlated(seed: Int, n: Int, k: Int, rho: Float): List(List(Float)) do
     rows(gaussians(seed, n * (k + 1)), k, rho, Nil)
   end
+
+  doc "n steps of an AR(1) series with unit variance: x(t) = phi x(t-1) + sqrt(1 - phi^2) e(t)."
+  fn ar1(seed: Int, n: Int, phi: Float): List(Float) do
+    let (_, out) = List.fold_left(gaussians(seed, n), (0.0, Nil), fn (acc, e) -> match acc do
+      (prev, xs) ->
+        let x = phi * prev + Math.sqrt(1.0 - phi * phi) * e
+        (x, Cons(x, xs))
+    end)
+    List.reverse(out)
+  end
 end
+

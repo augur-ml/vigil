@@ -94,13 +94,13 @@ mod VigilTest do
   end
 
   test "a gap coasts, the group still scores, and the series recovers" do
-    let rows = edit_range(present(VigilSim.correlated(3, 1500, 4, 0.3)), 600, 800, 0, fn _ -> None)
+    let rows = edit_range(present(VigilSim.correlated(3, 1700, 4, 0.3)), 1000, 1200, 0, fn _ -> None)
     let vs = run(Vigil.default_config(names(4)), rows)
-    assert List.all(List.range(600, 800), fn i -> kind_at(vs, i, 0) == Vigil.Gap)
-    assert List.all(List.range(600, 800), fn i ->
+    assert List.all(List.range(1000, 1200), fn i -> kind_at(vs, i, 0) == Vigil.Gap)
+    assert List.all(List.range(1000, 1200), fn i ->
       let v = unwrap(List.nth_opt(vs, i))
       v.group_p != None)
-    assert count_flags(vs, 800, 850, 0) <= 2
+    assert count_flags(vs, 1200, 1250, 0) <= 2
   end
 
   test "non-finite input is a gap and does not move the state" do
@@ -194,4 +194,83 @@ mod VigilTest do
     let own = fn col -> List.length(List.filter(window, fn v -> is_p_flag(kind_of(v, col))))
     assert own(0) <= 3 && own(1) <= 3
   end
+
+  pfn break_pair(rows: List(List(Float)), from: Int): List(List(Option(Float))) do
+    List.map(List.enumerate(rows), fn pair -> match pair do
+      (i, r) -> match r do
+        Cons(a, Cons(b, Nil)) -> if i >= from do [Some(a), Some(0.0 - a)] else [Some(a), Some(b)] end
+        _ -> [None, None]
+      end
+    end)
+  end
+
+  test "C1: a stuck series does not freeze the group stage" do
+    let pair = break_pair(VigilSim.correlated(31, 3000, 2, 0.95), 2000)
+    let rows = List.map(pair, fn r -> Cons(Some(5.0), r))
+    let vs = run(Vigil.default_config(names(3)), rows)
+    let window = List.take(List.drop(vs, 2000), 100)
+    assert List.length(List.filter(window, fn v -> v.group_flag)) >= 20
+  end
+
+  test "I1: whole-group gaps do not count as covariance updates" do
+    let d0 = require(Vigil.new(Vigil.default_config(names(2))))
+    let d = List.fold_left(List.range(0, 300), d0, fn (acc, _) ->
+      let (next, _) = Vigil.observe(acc, [None, None])
+      next)
+    assert d.cov_n == 0
+  end
+
+  test "I2: nothing reports Normal before a series can flag" do
+    let rows = edit(present(VigilSim.correlated(32, 600, 2, 0.3)), 150, 0, add(56.0))
+    let vs = run(Vigil.default_config(names(2)), rows)
+    assert kind_at(vs, 150, 0) == Vigil.WarmingUp
+    let spike = series_at(vs, 150, 0)
+    assert spike.p_value == None
+  end
+
+  pfn rotate_cell(i: Int, gone: Int, cell: (Int, Float)): Option(Float) do
+    let (j, x) = cell
+    if j == gone && i >= 400 do None
+    else if j == 2 do Some(0.0 - x)
+    else Some(x) end end
+  end
+
+  test "I4: the group keeps scoring while members drop in and out" do
+    let base = VigilSim.correlated(33, 3000, 3, 0.97)
+    let rows = List.map(List.enumerate(base), fn pair -> match pair do
+      (i, r) ->
+        let gone = int_mod(int_div(i, 97), 3)
+        List.map(List.enumerate(r), fn cell -> rotate_cell(i, gone, cell))
+    end)
+    let vs = run(Vigil.default_config(names(3)), rows)
+    assert List.all(List.drop(vs, 1500), fn v -> v.group_p != None)
+  end
+
+  test "I5: shift alarms stay within the false-alarm budget on autocorrelated errors" do
+    let counts = List.map(List.range(0, 4), fn seed ->
+      let a = VigilSim.ar1(400 + seed, 4000, 0.6)
+      let b = VigilSim.ar1(500 + seed, 4000, 0.6)
+      let rows = List.map(List.zip(a, b), fn p -> match p do (x, y) -> [Some(x), Some(y)] end)
+      let later = List.drop(run(Vigil.default_config(names(2)), rows), 1000)
+      let n = fn pred -> List.fold_left(later, 0, fn (acc, v) -> acc + List.length(List.filter(v.series, fn s -> pred(s.kind))))
+      (n(fn k -> k == Vigil.Shift), n(fn k -> is_flag(k))))
+    let shifts = List.fold_left(counts, 0, fn (a, c) -> match c do (x, _) -> a + x end)
+    let flags = List.fold_left(counts, 0, fn (a, c) -> match c do (_, y) -> a + y end)
+    let steps = int_to_float(4 * 2 * 3000)
+    assert int_to_float(shifts) / steps <= 0.01
+    assert int_to_float(flags) / steps <= 0.025
+  end
+
+  test "I6: a feed outage during warm-up does not collapse the starting scale" do
+    let noise = VigilSim.gaussians(34, 2000)
+    let rows = List.map(List.enumerate(noise), fn pair -> match pair do
+      (i, e) -> [if i == 0 || i >= 400 do Some(e) else None end]
+    end)
+    let vs = run(Vigil.default_config(names(1)), rows)
+    assert List.all(List.range(400, 1000), fn i ->
+      let s = series_at(vs, i, 0)
+      float_abs(s.z) < 50.0)
+    assert count_flags(vs, 400, 900, 0) <= 12
+  end
 end
+

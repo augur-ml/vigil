@@ -73,4 +73,13 @@ mod VigilSnapshotTest do
     end
     assert Result.is_err(VigilSnapshot.restore(config(), bumped))
   end
+
+  test "I3: restoring under a different alpha uses the new alpha" do
+    let (d, _) = feed(require(Vigil.new(config())), rows(22, 400))
+    let changed = { config() with alpha: 0.002 }
+    let restored = require(VigilSnapshot.restore(changed, VigilSnapshot.snapshot(d)))
+    assert restored.group_aci.target == 0.002
+    assert List.all(restored.series, fn st -> st.aci.target == 0.002 && st.aci.current <= st.aci.ceiling)
+  end
 end
+

@@ -45,10 +45,12 @@ mod Vigil do
   type Verdict = {step: Int, group_p: Option(Float), group_flag: Bool, series: List(SeriesVerdict)}
 
 
-  -- Per-series state (scored series only).
+  -- Per-series state (scored series only). `pending` holds warm-up values,
+  -- newest first, each marked observed (true) or carried forward (false);
+  -- `shift_window` calibrates the CUSUM statistic.
   type SeriesState = {
-    smooth: Option(VigilSmoothing.State), pending: List(Float), cusum: VigilCusum.Cusum,
-    window: VigilConformal.Window, aci: VigilConformal.Aci, q: Float,
+    smooth: Option(VigilSmoothing.State), pending: List((Float, Bool)), cusum: VigilCusum.Cusum,
+    window: VigilConformal.Window, shift_window: VigilConformal.Window, aci: VigilConformal.Aci, q: Float,
     last: Option(Float), same: Int, skip: Int
   }
 
@@ -139,10 +141,11 @@ mod Vigil do
     Math.max_int(c.warmup, if m == 0 do 10 else 2 * m end)
   end
 
-  -- The ACI threshold for this configuration: bounded to [alpha/4, 4*alpha]
+  doc "The ACI threshold for this configuration."
+  -- Bounded to [alpha/4, 4*alpha]
   -- (and to what the window can resolve) so a sustained anomaly cannot push
   -- it so low that nothing flags.
-  pfn aci_for(c: Config): VigilConformal.Aci do
+  fn aci_for(c: Config): VigilConformal.Aci do
     let floor = Math.max_float(1.0 / int_to_float(c.window + 1), c.alpha / 4.0)
     VigilConformal.aci_new(c.alpha, c.aci_rate, floor, Math.min_float(0.5, 4.0 * c.alpha))
   end
@@ -157,7 +160,7 @@ mod Vigil do
 
   pfn fresh_series(c: Config): SeriesState do
     { smooth: None, pending: Nil, cusum: VigilCusum.cusum_new(),
-      window: new_window(c),
+      window: new_window(c), shift_window: new_window(c),
       aci: aci_for(c),
       q: float_infinity(), last: None, same: 0, skip: 0 }
   end
@@ -192,20 +195,37 @@ mod Vigil do
     if x > k do k else if x < 0.0 - k do 0.0 - k else x end end
   end
 
-  -- The result of one series' step: new state, verdict, z for the group stage, and whether it flagged.
-  ptype Step = Step(SeriesState, SeriesVerdict, Option(Float), Bool)
+  -- Scores a series needs in its window before it can flag at alpha: a
+  -- p-value is never below 1/(count+1).
+  pfn scores_needed(c: Config): Int do Math.max_int(1, float_ceil(1.0 / c.alpha) - 1) end
+
+  pfn ready(c: Config, w: VigilConformal.Window): Bool do w.count >= scores_needed(c) end
+
+  -- One series' step: new state, verdict, its z for the group score, its z
+  -- for the covariance update (only while ready and Normal), and whether it
+  -- flagged.
+  ptype Step = Step(SeriesState, SeriesVerdict, Option(Float), Option(Float), Bool)
+
+  pfn warming_verdict(spec: SeriesSpec, raw: Option(Float)): SeriesVerdict do
+    { name: spec.name, value: raw, expected: 0.0, lower: 0.0, upper: 0.0,
+      z: 0.0, p_value: None, contribution: 0.0, kind: WarmingUp }
+  end
 
   pfn warming(st: SeriesState, spec: SeriesSpec, raw: Option(Float), c: Config, step: Int, target: Option(Float)): Step do
     let pending = match target do
-      Some(x) -> Cons(x, st.pending)
+      Some(x) -> Cons((x, true), st.pending)
       None -> match st.pending do
-        Cons(h, _) -> Cons(h, st.pending)
+        Cons((h, _), _) -> Cons((h, false), st.pending)
         Nil -> Nil
       end
     end
+    let observed = List.length(List.filter(pending, fn p -> match p do (_, real) -> real end))
     let n = List.length(pending)
-    let smooth = if n >= needed(c, spec) do
-      match VigilSmoothing.start(params(c, spec), List.reverse(pending)) do
+    let smooth = if observed >= needed(c, spec) do
+      let ordered = List.reverse(pending)
+      let values = List.map(ordered, fn p -> match p do (v, _) -> v end)
+      let real = List.map(ordered, fn p -> match p do (_, r) -> r end)
+      match VigilSmoothing.start_masked(params(c, spec), values, real) do
         Ok(s) -> Some(VigilSmoothing.shift_phase(s, step + 1 - n))
         Err(_) -> None
       end
@@ -214,8 +234,7 @@ mod Vigil do
       Some(_) -> { st with smooth: smooth, pending: Nil }
       None -> { st with pending: pending }
     end
-    Step(next, { name: spec.name, value: raw, expected: 0.0, lower: 0.0, upper: 0.0,
-                 z: 0.0, p_value: None, contribution: 0.0, kind: WarmingUp }, None, false)
+    Step(next, warming_verdict(spec, raw), None, None, false)
   end
 
   pfn observed(st: SeriesState, s: VigilSmoothing.State, spec: SeriesSpec, raw: Option(Float), base: Float,
@@ -224,16 +243,28 @@ mod Vigil do
     let f = VigilSmoothing.forecast(p, s)
     let sd = VigilSmoothing.sigma(s)
     let z = (x - f) / sd
+    let is_ready = ready(c, st.window)
     let pval = VigilConformal.p_value(st.window, float_abs(z))
-    let pflag = pval <= st.aci.current
+    let pflag = is_ready && pval <= st.aci.current
     let same = if st.last == Some(x) do st.same + 1 else 1 end
     let stuck = same >= c.stuck_steps
-    let (cusum, alarm) = VigilCusum.cusum_step(st.cusum, clamp(z, c.huber_k), c.cusum_k, c.cusum_h)
-    let kind = if stuck do Stuck
-      else match alarm do
-        Some(_) -> Shift
-        None -> if pflag do (if z > 0.0 do High else Low end) else Kind.Normal end
-      end end
+    let zc = clamp(z, c.huber_k)
+    -- The CUSUM statistic before any reset, calibrated like the errors so
+    -- autocorrelated errors cannot turn shift alarms into a second,
+    -- uncalibrated stream of flags.
+    let up = Math.max_float(0.0, st.cusum.up + zc - c.cusum_k)
+    let down = Math.max_float(0.0, st.cusum.down - zc - c.cusum_k)
+    let stat = Math.max_float(up, down)
+    let (cusum, alarm) = VigilCusum.cusum_step(st.cusum, zc, c.cusum_k, c.cusum_h)
+    let shift = match alarm do
+      Some(_) -> is_ready && ready(c, st.shift_window) && VigilConformal.p_value(st.shift_window, stat) <= st.aci.current
+      None -> false
+    end
+    let kind = if not is_ready do WarmingUp
+      else if stuck do Stuck
+      else if shift do Shift
+      else if pflag do (if z > 0.0 do High else Low end)
+      else Kind.Normal end end end end
     let skip = if kind == High || kind == Low do st.skip + 1 else 0 end
     let learn = match kind do
       High -> st.skip >= c.max_skip
@@ -243,21 +274,25 @@ mod Vigil do
     end
     let based = if kind == Shift do { s with level: x - VigilSmoothing.seasonal_sum(s) - s.trend } else s end
     let smooth = if learn do VigilSmoothing.update(p, based, x) else VigilSmoothing.coast(p, based) end
-    -- Every scored step enters the calibration window, flagged or not, so the
-    -- p-values stay calibrated. The window is lagged, so an anomaly is judged
+    -- Every scored step enters the calibration windows, flagged or not, so the
+    -- p-values stay calibrated. The windows are lagged, so an anomaly is judged
     -- against scores from before it began and cannot raise the bar for itself
     -- until it has lasted `lag` steps.
     let window = if stuck do st.window else VigilConformal.push(st.window, float_abs(z)) end
-    let aci = VigilConformal.aci_step(st.aci, pflag)
+    let shift_window = if stuck do st.shift_window else VigilConformal.push(st.shift_window, stat) end
+    let aci = if is_ready do VigilConformal.aci_step(st.aci, pflag || shift) else st.aci end
     let q = if (int_mod(step, 50) == 0 || float_is_infinite(st.q)) && window.count > 0 do
       VigilConformal.quantile(window, 1.0 - aci.current)
     else st.q end
     let expected = f + base
     let verdict = { name: spec.name, value: raw, expected: expected, lower: expected - st.q * sd,
-                    upper: expected + st.q * sd, z: z, p_value: Some(pval), contribution: 0.0, kind: kind }
-    let next = { st with smooth: Some(smooth), cusum: cusum, window: window, aci: aci, q: q,
-                 last: Some(x), same: same, skip: skip }
-    Step(next, verdict, if stuck do None else Some(z) end, kind != Kind.Normal)
+                    upper: expected + st.q * sd, z: z, p_value: if is_ready do Some(pval) else None end,
+                    contribution: 0.0, kind: kind }
+    let next = { st with smooth: Some(smooth), cusum: cusum, window: window, shift_window: shift_window,
+                 aci: aci, q: q, last: Some(x), same: same, skip: skip }
+    let z_group = if is_ready && not stuck do Some(z) else None end
+    let z_cov = if kind == Kind.Normal do Some(z) else None end
+    Step(next, verdict, z_group, z_cov, kind == High || kind == Low || kind == Shift || kind == Stuck)
   end
 
   pfn step_series(c: Config, step: Int, pairs: List((String, Option(Float))), spec: SeriesSpec, st: SeriesState): Step do
@@ -281,12 +316,25 @@ mod Vigil do
           Step({ st with smooth: Some(VigilSmoothing.coast(p, s)) },
                { name: spec.name, value: raw, expected: expected, lower: expected - st.q * sd,
                  upper: expected + st.q * sd, z: 0.0, p_value: None, contribution: 0.0, kind: Gap },
-               None, false)
+               None, None, false)
       end
     end
   end
 
   -- ── The group stage ───────────────────────────────────────────────────────
+
+  -- Cholesky of the shrunk covariance, shrinking harder if needed: updating
+  -- only present pairs does not keep the matrix positive definite, and full
+  -- shrinkage (the diagonal) always factors.
+  pfn factor(sub: VigilLinalg.Matrix, ridge: Float, deltas: List(Float)): Option(VigilLinalg.Matrix) do
+    match deltas do
+      Cons(d, rest) -> match VigilLinalg.cholesky(VigilLinalg.shrink(sub, d, ridge)) do
+        Ok(l) -> Some(l)
+        Err(_) -> factor(sub, ridge, rest)
+      end
+      Nil -> None
+    end
+  end
 
   -- Group score from the present errors: (score, contributions by series index), or None.
   pfn group_score(d: Detector, zs: List(Option(Float))): Option((Float, List(Float))) do
@@ -301,9 +349,9 @@ mod Vigil do
       let zp = List.map(present, fn p -> match p do (_, z) -> z end)
       let sub = VigilLinalg.select(d.cov, idx)
       let trace = List.fold_left(List.range(0, m), 0.0, fn (a, i) -> a + VigilLinalg.get(sub, i, i))
-      match VigilLinalg.cholesky(VigilLinalg.shrink(sub, d.config.shrinkage, 1.0e-9 * trace / int_to_float(m))) do
-        Err(_) -> None
-        Ok(l) ->
+      match factor(sub, 1.0e-9 * trace / int_to_float(m), [d.config.shrinkage, 0.5, 1.0]) do
+        None -> None
+        Some(l) ->
           let x = VigilLinalg.solve_spd(l, zp)
           let parts = List.map(List.zip(zp, x), fn p -> match p do (a, b) -> a * b end)
           let d2 = List.fold_left(parts, 0.0, fn (a, v) -> a + v)
@@ -330,21 +378,33 @@ mod Vigil do
     let steps = List.map(List.zip(scored(c), d.series), fn p -> match p do
       (spec, st) -> step_series(c, d.step, pairs, spec, st)
     end)
-    let states = List.map(steps, fn s -> match s do Step(st, _, _, _) -> st end)
-    let zs = List.map(steps, fn s -> match s do Step(_, _, z, _) -> z end)
-    let any_flag = List.any(steps, fn s -> match s do Step(_, _, _, f) -> f end)
+    let states = List.map(steps, fn s -> match s do Step(st, _, _, _, _) -> st end)
+    let zs = List.map(steps, fn s -> match s do Step(_, _, z, _, _) -> z end)
+    let zs_cov = List.map(steps, fn s -> match s do Step(_, _, _, z, _) -> z end)
     let scored_group = group_score(d, zs)
+    let group_ready = ready(c, d.group_window)
     let (group_p, group_flag, parts) = match scored_group do
       Some((g, parts)) ->
-        let gp = VigilConformal.p_value(d.group_window, g)
-        (Some(gp), gp <= d.group_aci.current, parts)
+        if group_ready do
+          let gp = VigilConformal.p_value(d.group_window, g)
+          (Some(gp), gp <= d.group_aci.current, parts)
+        else (None, false, parts) end
       None -> (None, false, List.map(zs, fn _ -> 0.0))
     end
     let verdicts = List.map(List.zip(steps, parts), fn p -> match p do
-      (Step(_, v, _, _), part) -> { v with contribution: part }
+      (Step(_, v, _, _, _), part) -> { v with contribution: part }
     end)
-    let learn = not group_flag && not any_flag
-    let cov = if learn do VigilLinalg.ew_update_present(d.cov, zs, c.cov_rate) else d.cov end
+    -- The covariance learns from the series that are ready and Normal, at a
+    -- step whose group p-value is not even suspicious (above the threshold's
+    -- ceiling, 4 * alpha); a flagged, stuck or warming series sits the step
+    -- out. It counts as an update only if two series took part.
+    let contributors = List.length(List.filter(zs_cov, fn z -> Option.is_some(z)))
+    let calm = match group_p do
+      Some(gp) -> gp > d.group_aci.ceiling
+      None -> true
+    end
+    let learn = calm && contributors >= 2
+    let cov = if learn do VigilLinalg.ew_update_present(d.cov, zs_cov, c.cov_rate) else d.cov end
     let cov_n = if learn do d.cov_n + 1 else d.cov_n end
     let group_window = match scored_group do
       Some((g, _)) -> VigilConformal.push(d.group_window, g)

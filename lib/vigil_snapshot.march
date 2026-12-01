@@ -5,7 +5,8 @@
 -- Every Float is written with VigilFloat, so a restored detector produces the
 -- same verdicts as the original. The fingerprint names the series (roles,
 -- baselines, seasons, in order) and the window settings; `restore` refuses a
--- snapshot taken under a different configuration.
+-- snapshot taken under a different configuration. Other settings, such as
+-- alpha, may change: the restored thresholds follow the new configuration.
 
 mod VigilSnapshot do
 
@@ -49,7 +50,10 @@ mod VigilSnapshot do
         Some(s) -> smooth_json(s)
         None -> Json.Null
       end),
-      ("pending", floats(st.pending)),
+      ("pending", Json.Array(List.map(st.pending, fn p -> match p do
+        (v, real) -> Json.Array([flt(v), Json.Bool(real)])
+      end))),
+      ("shift_window", window_json(st.shift_window)),
       ("cusum", Json.Object([("up", flt(st.cusum.up)), ("down", flt(st.cusum.down))])),
       ("window", window_json(st.window)), ("aci", aci_json(st.aci)), ("q", flt(st.q)),
       ("last", match st.last do
@@ -147,11 +151,30 @@ mod VigilSnapshot do
     end
   end
 
+  pfn pending_entry(j: JsonValue): Result((Float, Bool), String) do
+    match j do
+      Json.Array(Cons(v, Cons(Json.Bool(real), Nil))) -> Result.map(VigilFloat.decode(v), fn x -> (x, real))
+      _ -> Err("vigil snapshot: a pending entry must be [value, observed]")
+    end
+  end
+
+  -- The configuration's threshold, keeping the saved position clamped to its
+  -- bounds: a snapshot restored under a new alpha flags at the new alpha.
+  pfn rebuild_aci(c: Vigil.Config, saved: VigilConformal.Aci): VigilConformal.Aci do
+    let fresh = Vigil.aci_for(c)
+    { fresh with current: Math.max_float(fresh.floor, Math.min_float(fresh.ceiling, saved.current)) }
+  end
+
   pfn series_of(j: JsonValue): Result(Vigil.SeriesState, String) do
     let? smooth_json = field(j, "smooth")
     let? smooth = smooth_of(smooth_json)
     let? pending_json = field(j, "pending")
-    let? pending = float_list(pending_json)
+    let? pending = match pending_json do
+      Json.Array(xs) -> Result.collect(List.map(xs, pending_entry))
+      _ -> Err("vigil snapshot: pending must be an array")
+    end
+    let? shift_json = field(j, "shift_window")
+    let? shift_window = window_of(shift_json)
     let? cusum_json = field(j, "cusum")
     let? up = float_of(cusum_json, "up")
     let? down = float_of(cusum_json, "down")
@@ -167,7 +190,8 @@ mod VigilSnapshot do
     end
     let? same = int_of(j, "same")
     let? skip = int_of(j, "skip")
-    Ok({ smooth: smooth, pending: pending, cusum: { up: up, down: down }, window: window, aci: aci,
+    Ok({ smooth: smooth, pending: pending, cusum: { up: up, down: down }, window: window,
+         shift_window: shift_window, aci: aci,
          q: q, last: last, same: same, skip: skip })
   end
 
@@ -211,8 +235,9 @@ mod VigilSnapshot do
     let scored = List.length(List.filter(ok.series, fn s -> s.role == Vigil.Scored))
     if List.length(series) != scored || n != scored do Err("vigil snapshot: series count does not match the configuration")
     else
-      Ok({ config: ok, step: step, series: series, cov: { n: n, data: data }, cov_n: cov_n,
-           group_window: group_window, group_aci: group_aci })
+      Ok({ config: ok, step: step, series: List.map(series, fn st -> { st with aci: rebuild_aci(ok, st.aci) }),
+           cov: { n: n, data: data }, cov_n: cov_n,
+           group_window: group_window, group_aci: rebuild_aci(ok, group_aci) })
     end
   end
 end

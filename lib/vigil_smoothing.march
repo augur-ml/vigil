@@ -89,13 +89,16 @@ mod VigilSmoothing do
     List.fold_left(xs, 0.0, fn (a, x) -> a + x) / int_to_float(Math.max_int(1, List.length(xs)))
   end
 
-  -- Average deviation of `residuals` at each phase of `period`, centred on zero.
-  pfn phase_means(residuals: List(Float), period: Int): NativeFloatArr do
-    let sums = List.fold_left(List.enumerate(residuals), (NativeArray.make_float(period, 0.0), NativeArray.make_float(period, 0.0)), fn (acc, pair) ->
-      match (acc, pair) do
-        ((s, c), (i, r)) ->
-          let k = int_mod(i, period)
-          (NativeArray.set_float(s, k, NativeArray.get_float(s, k) + r), NativeArray.set_float(c, k, NativeArray.get_float(c, k) + 1.0))
+  -- Average deviation of the real `residuals` at each phase of `period`, centred on zero.
+  pfn phase_means(residuals: List(Float), real: List(Bool), period: {Int | _ > 0}): NativeFloatArr do
+    let zeroed = (NativeArray.make_float(period, 0.0), NativeArray.make_float(period, 0.0))
+    let sums = List.fold_left(List.enumerate(List.zip(residuals, real)), zeroed, fn (acc, item) ->
+      match (acc, item) do
+        ((s, c), (i, (r, real))) ->
+          if real do
+            let k = int_mod(i, period)
+            (NativeArray.set_float(s, k, NativeArray.get_float(s, k) + r), NativeArray.set_float(c, k, NativeArray.get_float(c, k) + 1.0))
+          else (s, c) end
       end)
     match sums do
       (s, c) ->
@@ -112,6 +115,17 @@ mod VigilSmoothing do
     end)
   end
 
+  pfn only_real(xs: List(Float), real: List(Bool)): List(Float) do
+    List.filter_map(List.zip(xs, real), fn p -> match p do
+      (x, r) -> if r do Some(x) else None end
+    end)
+  end
+
+  pfn warm_step(p: Params, st: State, pair: (Float, Bool)): State do
+    let (y, r) = pair
+    if r do update(p, st, y) else coast(p, st) end
+  end
+
   doc """
   A state fitted to `history` and current at its end (t = length of history).
   It sets level and seasonal terms from the history, then runs `update` over
@@ -119,26 +133,40 @@ mod VigilSmoothing do
   season.
   """
   fn start(p: Params, history: List(Float)): Result(State, String) do
+    start_masked(p, history, List.map(history, fn _ -> true))
+  end
+
+  doc """
+  `start` for a history where some positions were filled in rather than
+  observed (`real` is false there). Filled positions keep the seasonal phase
+  but never inform the level, seasons or scale, and the state coasts through
+  them, so a feed outage during warm-up cannot collapse the starting scale.
+  The minimum length counts real values only.
+  """
+  fn start_masked(p: Params, history: List(Float), real: List(Bool)): Result(State, String) do
     let longest = List.fold_left(p.seasons, 0, fn (a, m) -> Math.max_int(a, m))
     let needed = if longest == 0 do 10 else 2 * longest end
-    if List.length(history) < needed do
-      Err("vigil: need at least " ++ int_to_string(needed) ++ " values to start, got " ++ int_to_string(List.length(history)))
+    let observed = only_real(history, real)
+    if List.length(observed) < needed do
+      Err("vigil: need at least " ++ int_to_string(needed) ++ " values to start, got " ++ int_to_string(List.length(observed)))
     else if List.any(p.seasons, fn m -> m < 1) do
       Err("vigil: season lengths must be positive")
     else
-      let level = mean(take_float(history, Math.max_int(longest, 10)))
+      let level = mean(take_float(observed, Math.max_int(longest, 10)))
       let centred = List.map(history, fn y -> y - level)
       let built = List.fold_left(p.seasons, (Nil, centred), fn (acc, m) -> match acc do
         (arrs, res) ->
-          let arr = phase_means(res, m)
+          let arr = phase_means(res, real, Math.max_int(1, m))
           (Cons(arr, arrs), residuals_after(res, arr))
       end)
       match built do
         (arrs, res) ->
-          let deviations = List.map(res, fn r -> float_abs(r - Stats.median(res)))
+          let kept = only_real(res, real)
+          let centre = Stats.median(kept)
+          let deviations = List.map(kept, fn r -> float_abs(r - centre))
           let initial = { level: level, trend: 0.0, seasonal: List.reverse(arrs),
                           scale: 1.4826 * Stats.median(deviations), t: 0 }
-          Ok(List.fold_left(history, initial, fn (st, y) -> update(p, st, y)))
+          Ok(List.fold_left(List.zip(history, real), initial, fn (st, pair) -> warm_step(p, st, pair)))
       end
     end end
   end
