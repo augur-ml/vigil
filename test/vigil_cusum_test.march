@@ -1,0 +1,54 @@
+mod VigilCusumTest do
+  import VigilCusum
+  import VigilSim
+
+  -- Index of the first alarm at or after `from` (and its direction), if any.
+  pfn first_alarm(zs: List(Float), from: Int): Option((Int, Bool)) do
+    let (_, found) = List.fold_left(List.enumerate(zs), (VigilCusum.cusum_new(), None), fn (acc, pair) ->
+      match (acc, pair) do
+        ((c, None), (i, z)) ->
+          let (c2, alarm) = VigilCusum.cusum_step(c, z, 0.5, 5.0)
+          match alarm do
+            Some(up) -> if i >= from do (c2, Some((i, up))) else (c2, None) end
+            None -> (c2, None)
+          end
+        ((c, done), _) -> (c, done)
+      end)
+    found
+  end
+
+  test "a 1.5 sigma upward shift alarms upward within 15 steps" do
+    let zs = List.map(List.enumerate(VigilSim.gaussians(3, 400)), fn pair -> match pair do
+      (i, z) -> if i >= 200 do z + 1.5 else z end
+    end)
+    match first_alarm(zs, 200) do
+      Some((i, up)) -> assert up && i <= 215
+      None -> assert false
+    end
+  end
+
+  test "a downward shift alarms downward" do
+    let zs = List.map(List.enumerate(VigilSim.gaussians(5, 400)), fn pair -> match pair do
+      (i, z) -> if i >= 200 do z - 2.0 else z end
+    end)
+    match first_alarm(zs, 200) do
+      Some((i, up)) -> assert not up && i <= 210
+      None -> assert false
+    end
+  end
+
+  test "alarms reset both sums" do
+    let (c, alarm) = VigilCusum.cusum_step({ up: 4.9, down: 1.0 }, 1.0, 0.5, 5.0)
+    assert alarm == Some(true) && c.up == 0.0 && c.down == 0.0
+  end
+
+  test "property: mean run length on noise matches the two-sided design (~465)" do
+    let lengths = List.map(List.range(0, 50), fn seed ->
+      match first_alarm(VigilSim.gaussians(1000 + seed, 3000), 0) do
+        Some((i, _)) -> i + 1
+        None -> 3000
+      end)
+    let mean = int_to_float(List.fold_left(lengths, 0, fn (a, n) -> a + n)) / 50.0
+    assert mean >= 350.0 && mean <= 600.0
+  end
+end

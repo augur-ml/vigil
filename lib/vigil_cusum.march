@@ -1,0 +1,27 @@
+-- lib/vigil_cusum.march — two-sided CUSUM on standardized errors (Page 1954).
+--
+-- Each side accumulates evidence of a sustained shift beyond an allowance k
+-- (in standard deviations) and alarms when it passes the threshold h. With
+-- k = 0.5 and h = 5, the two-sided average run length on pure noise is
+-- about 465 steps, and a 1.5-sigma shift is usually caught within 10.
+
+mod VigilCusum do
+
+  -- The upward and downward cumulative sums.
+  type Cusum = {up: Float, down: Float}
+
+  doc "Both sums at zero."
+  fn cusum_new(): Cusum do { up: 0.0, down: 0.0 } end
+
+  doc """
+  Add one standardized error. Returns the new sums and `Some(true)` for an
+  upward alarm, `Some(false)` for a downward one; both sums reset on an alarm.
+  """
+  fn cusum_step(c: Cusum, z: Float, k: Float, h: Float): (Cusum, Option(Bool)) do
+    let up = Math.max_float(0.0, c.up + z - k)
+    let down = Math.max_float(0.0, c.down - z - k)
+    if up > h do (cusum_new(), Some(true))
+    else if down > h do (cusum_new(), Some(false))
+    else ({ up: up, down: down }, None) end end
+  end
+end

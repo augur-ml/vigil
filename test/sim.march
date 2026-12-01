@@ -1,0 +1,52 @@
+-- test/sim.march — deterministic simulated series for the tests.
+
+mod VigilSim do
+
+  doc "One step of a 31-bit linear congruential generator: the next state and a Float in [0, 1)."
+  fn lcg(x: Int): (Int, Float) do
+    let next = int_mod(1103515245 * x + 12345, 2147483648)
+    (next, int_to_float(next) / 2147483648.0)
+  end
+
+  doc "n uniform draws in (0, 1)."
+  fn uniforms(seed: Int, n: Int): List(Float) do
+    let (_, out) = List.fold_left(List.range(0, n), (seed, Nil), fn (acc, _) -> match acc do
+      (x, xs) ->
+        let (x2, _) = lcg(x)
+        (x2, Cons((int_to_float(x2) + 1.0) / 2147483650.0, xs))
+    end)
+    List.reverse(out)
+  end
+
+  pfn box_muller(us: List(Float), acc: List(Float)): List(Float) do
+    match us do
+      Cons(u1, Cons(u2, rest)) ->
+        let r = Math.sqrt(0.0 - 2.0 * Math.log(u1))
+        let a = 2.0 * Math.pi() * u2
+        box_muller(rest, Cons(r * Math.sin(a), Cons(r * Math.cos(a), acc)))
+      _ -> List.reverse(acc)
+    end
+  end
+
+  doc "n independent standard normal draws."
+  fn gaussians(seed: Int, n: Int): List(Float) do
+    List.take(box_muller(uniforms(seed, n + int_mod(n, 2)), Nil), n)
+  end
+
+  pfn rows(xs: List(Float), k: Int, rho: Float, acc: List(List(Float))): List(List(Float)) do
+    match xs do
+      Cons(f, rest) ->
+        if List.length(List.take(rest, k)) < k do List.reverse(acc)
+        else
+          let row = List.map(List.take(rest, k), fn e -> Math.sqrt(rho) * f + Math.sqrt(1.0 - rho) * e)
+          rows(List.drop(rest, k), k, rho, Cons(row, acc))
+        end
+      Nil -> List.reverse(acc)
+    end
+  end
+
+  doc "n rows of k standard normal series that share a common factor: corr(i, j) = rho."
+  fn correlated(seed: Int, n: Int, k: Int, rho: Float): List(List(Float)) do
+    rows(gaussians(seed, n * (k + 1)), k, rho, Nil)
+  end
+end
