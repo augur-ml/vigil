@@ -1,0 +1,107 @@
+-- lib/vigil_float.march — exact Float <-> JSON encoding.
+--
+-- `float_to_string` keeps 12 significant digits, so a Float written with it
+-- does not read back as the same number. Snapshots need exact values, so this
+-- module writes a finite non-zero Float as "<sign><hi>:<lo>:<e>", meaning
+-- (hi * 2^26 + lo) * 2^e. Multiplying or dividing by a power of two is exact
+-- in binary floating point, which is how the mantissa is found and rebuilt.
+-- The 53-bit mantissa is split in two because Int may be 32 bits wide on
+-- wasm32 and in the browser.
+
+mod VigilFloat do
+
+  pfn two26(): Float do 67108864.0 end
+  pfn two52(): Float do 4503599627370496.0 end
+  pfn two53(): Float do 9007199254740992.0 end
+
+  -- Scale `a` up into [2^52, 2^53), stopping at the subnormal floor.
+  pfn normalize_up(a: Float, e: Int): (Float, Int) do
+    if a < two52() && e > (0 - 1074) do
+      if a * 65536.0 < two52() && e - 16 >= (0 - 1074) do
+        normalize_up(a * 65536.0, e - 16)
+      else
+        normalize_up(a * 2.0, e - 1)
+      end
+    else
+      (a, e)
+    end
+  end
+
+  pfn normalize_down(a: Float, e: Int): (Float, Int) do
+    if a >= two53() do
+      if a / 65536.0 >= two53() do
+        normalize_down(a / 65536.0, e + 16)
+      else
+        normalize_down(a / 2.0, e + 1)
+      end
+    else
+      (a, e)
+    end
+  end
+
+  -- a * 2^e, exactly, for a representable result.
+  pfn scale(a: Float, e: Int): Float do
+    if e >= 16 do scale(a * 65536.0, e - 16)
+    else if e > 0 do scale(a * 2.0, e - 1)
+    else if e <= (0 - 16) do scale(a / 65536.0, e + 16)
+    else if e < 0 do scale(a / 2.0, e + 1)
+    else a end end end end
+  end
+
+  doc "Encode a Float as a JSON string that `decode` turns back into exactly the same value."
+  fn encode(x: Float): JsonValue do
+    if float_is_nan(x) do Json.Str("nan")
+    else if x == float_infinity() do Json.Str("inf")
+    else if x == float_neg_infinity() do Json.Str("-inf")
+    else if x == 0.0 do
+      if String.starts_with(float_to_string(x), "-") do Json.Str("-0") else Json.Str("0") end
+    else
+      let sign = if x < 0.0 do "-" else "" end
+      let (up, e1) = normalize_up(float_abs(x), 0)
+      let (m, e) = normalize_down(up, e1)
+      let hi = float_floor(m / two26())
+      let lo = float_to_int(m - int_to_float(hi) * two26())
+      Json.Str(sign ++ int_to_string(hi) ++ ":" ++ int_to_string(lo) ++ ":" ++ int_to_string(e))
+    end end end end
+  end
+
+  pfn parse_int(s: String): Result(Int, String) do
+    match string_to_int(s) do
+      Some(n) -> Ok(n)
+      None -> Err("vigil: not an integer: " ++ s)
+    end
+  end
+
+  pfn decode_parts(sign: Float, body: String): Result(Float, String) do
+    match String.split(body, ":") do
+      Cons(h, Cons(l, Cons(ex, Nil))) ->
+        let? hi = parse_int(h)
+        let? lo = parse_int(l)
+        let? e = parse_int(ex)
+        if hi < 0 || hi >= 134217728 || lo < 0 || lo >= 67108864 || e < (0 - 1074) || e > 971 do
+          Err("vigil: float encoding out of range: " ++ body)
+        else
+          Ok(sign * scale(int_to_float(hi) * two26() + int_to_float(lo), e))
+        end
+      _ -> Err("vigil: malformed float encoding: " ++ body)
+    end
+  end
+
+  doc "Decode a value written by `encode`."
+  fn decode(j: JsonValue): Result(Float, String) do
+    match j do
+      Json.Str("nan") -> Ok(float_nan())
+      Json.Str("inf") -> Ok(float_infinity())
+      Json.Str("-inf") -> Ok(float_neg_infinity())
+      Json.Str("0") -> Ok(0.0)
+      Json.Str("-0") -> Ok(0.0 * (0.0 - 1.0))
+      Json.Str(s) ->
+        if String.starts_with(s, "-") do
+          decode_parts(0.0 - 1.0, String.slice_bytes(s, 1, String.byte_size(s) - 1))
+        else
+          decode_parts(1.0, s)
+        end
+      _ -> Err("vigil: a float must be encoded as a string")
+    end
+  end
+end

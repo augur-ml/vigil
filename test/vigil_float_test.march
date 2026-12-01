@@ -1,0 +1,49 @@
+mod VigilFloatTest do
+  needs IO.Clock
+  needs IO.Process
+  import VigilFloat
+
+  pfn round_trips(x: Float): Bool do
+    match VigilFloat.decode(VigilFloat.encode(x)) do
+      Ok(y) -> y == x
+      Err(_) -> false
+    end
+  end
+
+  test "round-trips values float_to_string loses" do
+    assert round_trips(0.1 + 0.2)
+    assert round_trips(1.0 / 3.0)
+    assert round_trips(0.0622023418546218)
+    assert round_trips(123456789.123456789)
+    assert round_trips(0.0 - 2.5e-7)
+    assert round_trips(1.0e308)
+    assert round_trips(5.0e-324)
+  end
+
+  test "special values" do
+    match VigilFloat.decode(VigilFloat.encode(float_nan())) do
+      Ok(y) -> assert float_is_nan(y)
+      Err(_) -> assert false
+    end
+    assert round_trips(float_infinity())
+    assert round_trips(float_neg_infinity())
+    match VigilFloat.decode(VigilFloat.encode(0.0 * (0.0 - 1.0))) do
+      Ok(y) -> assert y == 0.0 && String.starts_with(float_to_string(y), "-")
+      Err(_) -> assert false
+    end
+    match VigilFloat.decode(VigilFloat.encode(0.0)) do
+      Ok(y) -> assert y == 0.0 && not String.starts_with(float_to_string(y), "-")
+      Err(_) -> assert false
+    end
+  end
+
+  test "property: random floats round-trip" do
+    Check.all(Gen.float(0.0 - 1.0e12, 1.0e12), fn x -> round_trips(x))
+  end
+
+  test "rejects malformed input" do
+    assert Result.is_err(VigilFloat.decode(Json.Str("1:2")))
+    assert Result.is_err(VigilFloat.decode(Json.Number(1.0)))
+    assert Result.is_err(VigilFloat.decode(Json.Str("a:b:c")))
+  end
+end

@@ -1,0 +1,4 @@
+mod Vigil do
+  doc "The library version."
+  fn version(): String do "0.1.0" end
+end

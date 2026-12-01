@@ -1,0 +1,8 @@
+[package]
+name = "vigil"
+version = "0.1.0"
+march = ">= 0.8.0"
+license = "MIT"
+type = "lib"
+entrypoint = "lib/vigil.march"
+description = "Calibrated multivariate anomaly detection for streaming series, in pure March"
