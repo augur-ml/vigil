@@ -55,7 +55,7 @@ mod VigilConformalTest do
   end
 
   test "ACI raises its threshold after misses and lowers it after flags, within bounds" do
-    let a = VigilConformal.aci_new(0.01, 0.005, 0.001)
+    let a = VigilConformal.aci_new(0.01, 0.005, 0.001, 0.5)
     let up = VigilConformal.aci_step(a, false)
     assert up.current > a.current
     let down = VigilConformal.aci_step(a, true)
@@ -65,4 +65,14 @@ mod VigilConformalTest do
     let capped = List.fold_left(List.range(0, 100000), a, fn (acc, _) -> VigilConformal.aci_step(acc, false))
     assert capped.current == 0.5
   end
+
+  test "a lagged window admits scores only after `lag` later pushes" do
+    let w = List.fold_left([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0], VigilConformal.empty_lagged(5, 2), fn (acc, x) -> VigilConformal.push(acc, x))
+    assert w.count == 5
+    assert sorted(VigilConformal.values(w)) == [1.0, 2.0, 3.0, 4.0, 5.0]
+    assert VigilConformal.p_value(w, 6.0) == 1.0 / 6.0
+    let w2 = VigilConformal.push(w, 8.0)
+    assert sorted(VigilConformal.values(w2)) == [2.0, 3.0, 4.0, 5.0, 6.0]
+  end
 end
+

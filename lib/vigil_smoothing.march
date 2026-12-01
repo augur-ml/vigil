@@ -142,4 +142,18 @@ mod VigilSmoothing do
       end
     end end
   end
+
+  doc """
+  Move the state `offset` steps later in time without changing any forecast:
+  t grows by `offset` and each seasonal array is rotated with it. Used to
+  align a state started on a series' own history with the global step.
+  """
+  fn shift_phase(s: State, offset: Int): State do
+    let rotated = List.map(s.seasonal, fn arr ->
+      let period = NativeArray.length_float(arr)
+      NativeArray.from_list_float(List.map(List.range(0, period), fn j ->
+        NativeArray.get_float(arr, int_mod_euclid(j - offset, period)))))
+    { s with seasonal: rotated, t: s.t + offset }
+  end
 end
+

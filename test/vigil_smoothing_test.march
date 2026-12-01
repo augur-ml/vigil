@@ -76,4 +76,13 @@ mod VigilSmoothingTest do
     assert Result.is_err(VigilSmoothing.start(params([24], true, 0.1, 0.1), List.map(List.range(0, 30), fn _ -> 1.0)))
     assert Result.is_err(VigilSmoothing.start(params([], true, 0.1, 0.1), [1.0, 2.0]))
   end
+
+  test "shift_phase moves time and rotates seasonal terms with it" do
+    let p = params([4], true, 0.1, 0.1)
+    let s = { level: 0.0, trend: 0.0, seasonal: [NativeArray.from_list_float([0.0, 1.0, 2.0, 3.0])], scale: 1.0, t: 0 }
+    let shifted = VigilSmoothing.shift_phase(s, 2)
+    assert shifted.t == 2
+    assert VigilSmoothing.forecast(p, shifted) == VigilSmoothing.forecast(p, s)
+    assert VigilSmoothing.forecast(p, VigilSmoothing.coast(p, shifted)) == VigilSmoothing.forecast(p, VigilSmoothing.coast(p, s))
+  end
 end

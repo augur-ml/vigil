@@ -87,4 +87,23 @@ mod VigilLinalg do
     let y = forward(l, NativeArray.from_list_float(b), zero, 0)
     NativeArray.to_list_float(backward(l, y, zero, l.n - 1))
   end
+
+  doc "The n x n identity matrix."
+  fn identity(n: Int): Matrix do tabulate(n, fn (i, j) -> if i == j do 1.0 else 0.0 end) end
+
+  doc """
+  `ew_update` for a vector with missing entries: only entries (i, j) where
+  both values are present move; the rest keep their value.
+  """
+  fn ew_update_present(cov: Matrix, z: List(Option(Float)), rate: Float): Matrix do
+    let vals = NativeArray.from_list_float(List.map(z, fn v -> Option.unwrap_or(v, 0.0)))
+    let mask = NativeArray.from_list_int(List.map(z, fn v -> if Option.is_some(v) do 1 else 0 end))
+    tabulate(cov.n, fn (i, j) ->
+      if NativeArray.get_int(mask, i) == 1 && NativeArray.get_int(mask, j) == 1 do
+        (1.0 - rate) * get(cov, i, j) + rate * NativeArray.get_float(vals, i) * NativeArray.get_float(vals, j)
+      else
+        get(cov, i, j)
+      end)
+  end
 end
+

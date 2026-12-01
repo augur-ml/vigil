@@ -1,4 +1,357 @@
+-- lib/vigil.march — calibrated anomaly detection for groups of related series.
+--
+-- A group is a fixed list of series observed on one time grid. Each scored
+-- series gets a robust Holt-Winters forecast (VigilSmoothing), optionally
+-- relative to a baseline input series. Its standardized one-step error gets
+-- a conformal p-value (VigilConformal), a CUSUM for sustained shifts
+-- (VigilCusum), and rules for stuck values and gaps. The group stage scores
+-- the vector of errors with a shrinkage covariance (VigilLinalg), so a broken
+-- relationship between series is caught even when each series looks normal.
+--
+--   let c = Vigil.default_config([{ name: "a", role: Vigil.Scored, baseline: None, seasons: [24] }, ...])
+--   match Vigil.new(c) do
+--     Ok(d) -> let (d2, verdict) = Vigil.observe(d, [Some(1.5), ...])
+--     Err(e) -> ...
+--   end
+
 mod Vigil do
+
+  -- Scored series can raise anomalies; Input series only serve as baselines.
+  type Role = Scored | Input
+  derive Eq for Role
+
+  -- One series of the group.
+  type SeriesSpec = {name: String, role: Role, baseline: Option(String), seasons: List(Int)}
+
+  -- Detector settings. `default_config` fills in tested defaults.
+  type Config = {
+    series: List(SeriesSpec), alpha: Float, window: Int, lag: Int, aci_rate: Float, warmup: Int,
+    level_rate: Float, trend_rate: Float, season_rate: Float, huber_k: Float, scale_rate: Float,
+    cov_rate: Float, shrinkage: Float, cusum_k: Float, cusum_h: Float, stuck_steps: Int, max_skip: Int
+  }
+
+  -- What a scored series did at one step.
+  type Kind = Normal | High | Low | Shift | Stuck | Gap | WarmingUp
+  derive Eq for Kind
+
+  -- One scored series at one step. Unknown values are 0.0 while warming up,
+  -- and the interval is infinite until the series has scores.
+  type SeriesVerdict = {
+    name: String, value: Option(Float), expected: Float, lower: Float, upper: Float,
+    z: Float, p_value: Option(Float), contribution: Float, kind: Kind
+  }
+
+  -- The group at one step.
+  type Verdict = {step: Int, group_p: Option(Float), group_flag: Bool, series: List(SeriesVerdict)}
+
+  -- Per-series state (scored series only).
+  type SeriesState = {
+    smooth: Option(VigilSmoothing.State), pending: List(Float), cusum: VigilCusum.Cusum,
+    window: VigilConformal.Window, aci: VigilConformal.Aci, q: Float,
+    last: Option(Float), same: Int, skip: Int
+  }
+
+  -- The whole detector. Pure data: pass it back into `observe`.
+  type Detector = {
+    config: Config, step: Int, series: List(SeriesState), cov: VigilLinalg.Matrix, cov_n: Int,
+    group_window: VigilConformal.Window, group_aci: VigilConformal.Aci
+  }
+
   doc "The library version."
   fn version(): String do "0.1.0" end
+
+  -- ── Configuration ─────────────────────────────────────────────────────────
+
+  pfn longest(seasons: List(Int)): Int do List.fold_left(seasons, 0, fn (a, m) -> Math.max_int(a, m)) end
+
+  doc "A configuration with the documented defaults for these series."
+  fn default_config(series: List(SeriesSpec)): Config do
+    let season = List.fold_left(series, 0, fn (a, s) -> Math.max_int(a, longest(s.seasons)))
+    { series: series, alpha: 0.01, window: 1000, lag: 120, aci_rate: 0.0005, warmup: Math.max_int(100, 2 * season),
+      level_rate: 0.1, trend_rate: 0.0, season_rate: 0.1, huber_k: 2.0, scale_rate: 0.1,
+      cov_rate: 0.01, shrinkage: 0.1, cusum_k: 0.5, cusum_h: 5.0, stuck_steps: 30, max_skip: 30 }
+  end
+
+  pfn scored(c: Config): List(SeriesSpec) do List.filter(c.series, fn s -> s.role == Scored) end
+
+  pfn rate_ok(x: Float): Bool do x >= 0.0 && x <= 1.0 end
+
+  pfn find_spec(c: Config, name: String): Option(SeriesSpec) do List.find(c.series, fn s -> s.name == name) end
+
+  pfn duplicate_names(series: List(SeriesSpec)): Bool do
+    let names = List.map(series, fn s -> s.name)
+    List.length(List.dedup(List.sort_by(names, fn (a, b) -> a < b))) != List.length(names)
+  end
+
+  pfn baselines_ok(c: Config): Bool do
+    List.all(c.series, fn s -> match s.baseline do
+      None -> true
+      Some(b) -> match find_spec(c, b) do
+        Some(spec) -> spec.role == Input
+        None -> false
+      end
+    end)
+  end
+
+  doc "The configuration if it is usable, or a message saying what is wrong."
+  fn validate(c: Config): Result(Config, String) do
+    if List.is_empty(scored(c)) do Err("vigil: the group needs at least one scored series")
+    else if List.length(c.series) > 64 do Err("vigil: at most 64 series per group")
+    else if duplicate_names(c.series) do Err("vigil: series names must be unique")
+    else if not baselines_ok(c) do Err("vigil: a baseline must name an Input series of the group")
+    else if c.alpha <= 0.0 || c.alpha > 0.5 do Err("vigil: alpha must be in (0, 0.5]")
+    else if c.window < 50 do Err("vigil: window must be at least 50")
+    else if c.lag < 0 || c.lag > 100000 do Err("vigil: lag must be between 0 and 100000")
+    else if c.alpha < 1.0 / int_to_float(c.window + 1) do
+      Err("vigil: alpha " ++ float_to_string(c.alpha) ++ " is below 1/(window+1); a window of " ++
+        int_to_string(c.window) ++ " cannot resolve it")
+    else if List.any(c.series, fn s -> List.any(s.seasons, fn m -> m < 1)) do Err("vigil: season lengths must be positive")
+    else if not (rate_ok(c.level_rate) && rate_ok(c.trend_rate) && rate_ok(c.season_rate) && rate_ok(c.scale_rate)
+                 && rate_ok(c.cov_rate) && rate_ok(c.shrinkage) && rate_ok(c.aci_rate)) do
+      Err("vigil: rates and shrinkage must be in [0, 1]")
+    else if c.warmup < 1 || c.stuck_steps < 2 || c.max_skip < 1 || c.huber_k <= 0.0 || c.cusum_h <= 0.0 do
+      Err("vigil: warmup, stuck_steps, max_skip, huber_k and cusum_h must be positive")
+    else Ok(c) end end end end end end end end end end end
+  end
+
+  pfn params(c: Config, s: SeriesSpec): VigilSmoothing.Params do
+    { level_rate: c.level_rate, trend_rate: c.trend_rate, season_rate: c.season_rate, seasons: s.seasons,
+      robust: true, huber_k: c.huber_k, scale_rate: c.scale_rate }
+  end
+
+  pfn needed(c: Config, s: SeriesSpec): Int do
+    let m = longest(s.seasons)
+    Math.max_int(c.warmup, if m == 0 do 10 else 2 * m end)
+  end
+
+  -- The ACI threshold for this configuration: bounded to [alpha/4, 4*alpha]
+  -- (and to what the window can resolve) so a sustained anomaly cannot push
+  -- it so low that nothing flags.
+  pfn aci_for(c: Config): VigilConformal.Aci do
+    let floor = Math.max_float(1.0 / int_to_float(c.window + 1), c.alpha / 4.0)
+    VigilConformal.aci_new(c.alpha, c.aci_rate, floor, Math.min_float(0.5, 4.0 * c.alpha))
+  end
+
+  pfn window_cap(c: Config): {Int | _ > 0} do Math.max_int(1, c.window) end
+
+  pfn window_lag(c: Config): {Int | _ >= 0} do Math.max_int(0, c.lag) end
+
+  pfn new_window(c: Config): VigilConformal.Window do
+    VigilConformal.empty_lagged(window_cap(c), window_lag(c))
+  end
+
+  pfn fresh_series(c: Config): SeriesState do
+    { smooth: None, pending: Nil, cusum: VigilCusum.cusum_new(),
+      window: new_window(c),
+      aci: aci_for(c),
+      q: float_infinity(), last: None, same: 0, skip: 0 }
+  end
+
+  doc "A detector with no history, or Err if the configuration is not usable."
+  fn new(c: Config): Result(Detector, String) do
+    let? ok = validate(c)
+    let k = List.length(scored(ok))
+    Ok({ config: ok, step: 0, series: List.map(scored(ok), fn _ -> fresh_series(ok)),
+         cov: VigilLinalg.identity(k), cov_n: 0,
+         group_window: new_window(ok),
+         group_aci: aci_for(ok) })
+  end
+
+  -- ── One series, one step ──────────────────────────────────────────────────
+
+  pfn finite(v: Option(Float)): Option(Float) do
+    match v do
+      Some(x) -> if float_is_nan(x) || float_is_infinite(x) do None else Some(x) end
+      None -> None
+    end
+  end
+
+  pfn value_of(pairs: List((String, Option(Float))), name: String): Option(Float) do
+    match List.find(pairs, fn p -> match p do (n, _) -> n == name end) do
+      Some((_, v)) -> v
+      None -> None
+    end
+  end
+
+  pfn clamp(x: Float, k: Float): Float do
+    if x > k do k else if x < 0.0 - k do 0.0 - k else x end end
+  end
+
+  -- The result of one series' step: new state, verdict, z for the group stage, and whether it flagged.
+  ptype Step = Step(SeriesState, SeriesVerdict, Option(Float), Bool)
+
+  pfn warming(st: SeriesState, spec: SeriesSpec, raw: Option(Float), c: Config, step: Int, target: Option(Float)): Step do
+    let pending = match target do
+      Some(x) -> Cons(x, st.pending)
+      None -> match st.pending do
+        Cons(h, _) -> Cons(h, st.pending)
+        Nil -> Nil
+      end
+    end
+    let n = List.length(pending)
+    let smooth = if n >= needed(c, spec) do
+      match VigilSmoothing.start(params(c, spec), List.reverse(pending)) do
+        Ok(s) -> Some(VigilSmoothing.shift_phase(s, step + 1 - n))
+        Err(_) -> None
+      end
+    else None end
+    let next = match smooth do
+      Some(_) -> { st with smooth: smooth, pending: Nil }
+      None -> { st with pending: pending }
+    end
+    Step(next, { name: spec.name, value: raw, expected: 0.0, lower: 0.0, upper: 0.0,
+                 z: 0.0, p_value: None, contribution: 0.0, kind: WarmingUp }, None, false)
+  end
+
+  pfn observed(st: SeriesState, s: VigilSmoothing.State, spec: SeriesSpec, raw: Option(Float), base: Float,
+               c: Config, step: Int, x: Float): Step do
+    let p = params(c, spec)
+    let f = VigilSmoothing.forecast(p, s)
+    let sd = VigilSmoothing.sigma(s)
+    let z = (x - f) / sd
+    let pval = VigilConformal.p_value(st.window, float_abs(z))
+    let pflag = pval <= st.aci.current
+    let same = if st.last == Some(x) do st.same + 1 else 1 end
+    let stuck = same >= c.stuck_steps
+    let (cusum, alarm) = VigilCusum.cusum_step(st.cusum, clamp(z, c.huber_k), c.cusum_k, c.cusum_h)
+    let kind = if stuck do Stuck
+      else match alarm do
+        Some(_) -> Shift
+        None -> if pflag do (if z > 0.0 do High else Low end) else Kind.Normal end
+      end end
+    let skip = if kind == High || kind == Low do st.skip + 1 else 0 end
+    let learn = match kind do
+      High -> st.skip >= c.max_skip
+      Low -> st.skip >= c.max_skip
+      Stuck -> false
+      _ -> true
+    end
+    let based = if kind == Shift do { s with level: x - VigilSmoothing.seasonal_sum(s) - s.trend } else s end
+    let smooth = if learn do VigilSmoothing.update(p, based, x) else VigilSmoothing.coast(p, based) end
+    -- Every scored step enters the calibration window, flagged or not, so the
+    -- p-values stay calibrated. The window is lagged, so an anomaly is judged
+    -- against scores from before it began and cannot raise the bar for itself
+    -- until it has lasted `lag` steps.
+    let window = if stuck do st.window else VigilConformal.push(st.window, float_abs(z)) end
+    let aci = VigilConformal.aci_step(st.aci, pflag)
+    let q = if (int_mod(step, 50) == 0 || float_is_infinite(st.q)) && window.count > 0 do
+      VigilConformal.quantile(window, 1.0 - aci.current)
+    else st.q end
+    let expected = f + base
+    let verdict = { name: spec.name, value: raw, expected: expected, lower: expected - st.q * sd,
+                    upper: expected + st.q * sd, z: z, p_value: Some(pval), contribution: 0.0, kind: kind }
+    let next = { st with smooth: Some(smooth), cusum: cusum, window: window, aci: aci, q: q,
+                 last: Some(x), same: same, skip: skip }
+    Step(next, verdict, if stuck do None else Some(z) end, kind != Kind.Normal)
+  end
+
+  pfn step_series(c: Config, step: Int, pairs: List((String, Option(Float))), spec: SeriesSpec, st: SeriesState): Step do
+    let raw = value_of(pairs, spec.name)
+    let base_value = match spec.baseline do
+      None -> Some(0.0)
+      Some(b) -> value_of(pairs, b)
+    end
+    let target = match (raw, base_value) do
+      (Some(v), Some(b)) -> Some(v - b)
+      _ -> None
+    end
+    match st.smooth do
+      None -> warming(st, spec, raw, c, step, target)
+      Some(s) -> match target do
+        Some(x) -> observed(st, s, spec, raw, Option.unwrap_or(base_value, 0.0), c, step, x)
+        None ->
+          let p = params(c, spec)
+          let sd = VigilSmoothing.sigma(s)
+          let expected = VigilSmoothing.forecast(p, s) + Option.unwrap_or(base_value, 0.0)
+          Step({ st with smooth: Some(VigilSmoothing.coast(p, s)) },
+               { name: spec.name, value: raw, expected: expected, lower: expected - st.q * sd,
+                 upper: expected + st.q * sd, z: 0.0, p_value: None, contribution: 0.0, kind: Gap },
+               None, false)
+      end
+    end
+  end
+
+  -- ── The group stage ───────────────────────────────────────────────────────
+
+  -- Group score from the present errors: (score, contributions by series index), or None.
+  pfn group_score(d: Detector, zs: List(Option(Float))): Option((Float, List(Float))) do
+    let present = List.filter_map(List.enumerate(zs), fn pair -> match pair do
+      (i, Some(z)) -> Some((i, z))
+      _ -> None
+    end)
+    let m = List.length(present)
+    if m < 2 || d.cov_n < d.config.warmup do None
+    else
+      let idx = List.map(present, fn p -> match p do (i, _) -> i end)
+      let zp = List.map(present, fn p -> match p do (_, z) -> z end)
+      let sub = VigilLinalg.select(d.cov, idx)
+      let trace = List.fold_left(List.range(0, m), 0.0, fn (a, i) -> a + VigilLinalg.get(sub, i, i))
+      match VigilLinalg.cholesky(VigilLinalg.shrink(sub, d.config.shrinkage, 1.0e-9 * trace / int_to_float(m))) do
+        Err(_) -> None
+        Ok(l) ->
+          let x = VigilLinalg.solve_spd(l, zp)
+          let parts = List.map(List.zip(zp, x), fn p -> match p do (a, b) -> a * b end)
+          let d2 = List.fold_left(parts, 0.0, fn (a, v) -> a + v)
+          let by_index = List.map(List.range(0, List.length(zs)), fn i ->
+            match List.find(List.zip(idx, parts), fn p -> match p do (j, _) -> j == i end) do
+              Some((_, v)) -> v
+              None -> 0.0
+            end)
+          Some(((d2 - int_to_float(m)) / Math.sqrt(2.0 * int_to_float(m)), by_index))
+      end
+    end
+  end
+
+  -- ── Public API ────────────────────────────────────────────────────────────
+
+  doc """
+  Feed one step: one value per series of the configuration, in its order
+  (`None` for missing). Returns the next detector and the verdict.
+  """
+  fn observe(d: Detector, values: List(Option(Float))): (Detector, Vigil.Verdict) do
+    let c = d.config
+    let padded = List.take(List.append(values, List.map(c.series, fn _ -> None)), List.length(c.series))
+    let pairs = List.map(List.zip(c.series, padded), fn p -> match p do (s, v) -> (s.name, finite(v)) end)
+    let steps = List.map(List.zip(scored(c), d.series), fn p -> match p do
+      (spec, st) -> step_series(c, d.step, pairs, spec, st)
+    end)
+    let states = List.map(steps, fn s -> match s do Step(st, _, _, _) -> st end)
+    let zs = List.map(steps, fn s -> match s do Step(_, _, z, _) -> z end)
+    let any_flag = List.any(steps, fn s -> match s do Step(_, _, _, f) -> f end)
+    let scored_group = group_score(d, zs)
+    let (group_p, group_flag, parts) = match scored_group do
+      Some((g, parts)) ->
+        let gp = VigilConformal.p_value(d.group_window, g)
+        (Some(gp), gp <= d.group_aci.current, parts)
+      None -> (None, false, List.map(zs, fn _ -> 0.0))
+    end
+    let verdicts = List.map(List.zip(steps, parts), fn p -> match p do
+      (Step(_, v, _, _), part) -> { v with contribution: part }
+    end)
+    let learn = not group_flag && not any_flag
+    let cov = if learn do VigilLinalg.ew_update_present(d.cov, zs, c.cov_rate) else d.cov end
+    let cov_n = if learn do d.cov_n + 1 else d.cov_n end
+    let group_window = match scored_group do
+      Some((g, _)) -> VigilConformal.push(d.group_window, g)
+      None -> d.group_window
+    end
+    let group_aci = match group_p do
+      Some(_) -> VigilConformal.aci_step(d.group_aci, group_flag)
+      None -> d.group_aci
+    end
+    let next = { d with step: d.step + 1, series: states, cov: cov, cov_n: cov_n,
+                 group_window: group_window, group_aci: group_aci }
+    (next, { step: d.step, group_p: group_p, group_flag: group_flag, series: verdicts })
+  end
+
+  doc "Run a new detector over rows of values and return every verdict."
+  fn replay(c: Config, rows: List(List(Option(Float)))): Result(List(Vigil.Verdict), String) do
+    let? d = new(c)
+    let (_, out) = List.fold_left(rows, (d, Nil), fn (acc, row) -> match acc do
+      (det, vs) ->
+        let (det2, v) = observe(det, row)
+        (det2, Cons(v, vs))
+    end)
+    Ok(List.reverse(out))
+  end
 end

@@ -1,0 +1,197 @@
+mod VigilTest do
+  import Vigil
+  import VigilSim
+
+  pfn spec(name: String): Vigil.SeriesSpec do
+    { name: name, role: Vigil.Scored, baseline: None, seasons: [] }
+  end
+
+  pfn names(k: Int): List(Vigil.SeriesSpec) do
+    List.map(List.range(0, k), fn i -> spec("s" ++ int_to_string(i)))
+  end
+
+  pfn present(rows: List(List(Float))): List(List(Option(Float))) do
+    List.map(rows, fn r -> List.map(r, fn x -> Some(x)))
+  end
+
+  pfn require(r: Result(a, String)): a do
+    match r do
+      Ok(v) -> v
+      Err(e) -> panic(e)
+    end
+  end
+
+  pfn run(c: Vigil.Config, rows: List(List(Option(Float)))): List(Vigil.Verdict) do
+    require(Vigil.replay(c, rows))
+  end
+
+  -- Change entry `col` of row `at` with f.
+  pfn edit(rows: List(List(Option(Float))), at: Int, col: Int, f: Option(Float) -> Option(Float)): List(List(Option(Float))) do
+    List.map(List.enumerate(rows), fn pair -> match pair do
+      (i, r) -> if i != at do r else List.map(List.enumerate(r), fn cell -> match cell do
+        (j, v) -> if j == col do f(v) else v end
+      end) end
+    end)
+  end
+
+  pfn edit_range(rows: List(List(Option(Float))), from: Int, until: Int, col: Int, f: Option(Float) -> Option(Float)): List(List(Option(Float))) do
+    List.fold_left(List.range(from, until), rows, fn (acc, i) -> edit(acc, i, col, f))
+  end
+
+  pfn kind_at(vs: List(Vigil.Verdict), step: Int, col: Int): Vigil.Kind do
+    let v = unwrap(List.nth_opt(vs, step))
+    let s = unwrap(List.nth_opt(v.series, col))
+    s.kind
+  end
+
+  pfn series_at(vs: List(Vigil.Verdict), step: Int, col: Int): Vigil.SeriesVerdict do
+    let v = unwrap(List.nth_opt(vs, step))
+    unwrap(List.nth_opt(v.series, col))
+  end
+
+  pfn kind_of(v: Vigil.Verdict, col: Int): Vigil.Kind do
+    let s = unwrap(List.nth_opt(v.series, col))
+    s.kind
+  end
+
+  pfn is_flag(k: Vigil.Kind): Bool do
+    match k do
+      Vigil.High -> true
+      Vigil.Low -> true
+      Vigil.Shift -> true
+      _ -> false
+    end
+  end
+
+  pfn is_p_flag(k: Vigil.Kind): Bool do
+    match k do
+      Vigil.High -> true
+      Vigil.Low -> true
+      _ -> false
+    end
+  end
+
+  pfn count_flags(vs: List(Vigil.Verdict), from: Int, until: Int, col: Int): Int do
+    List.length(List.filter(List.range(from, until), fn i -> is_flag(kind_at(vs, i, col))))
+  end
+
+  pfn add(d: Float): Option(Float) -> Option(Float) do fn v -> Option.map(v, fn x -> x + d) end
+
+  test "warm-up never flags" do
+    let rows = edit(present(VigilSim.correlated(1, 300, 3, 0.3)), 50, 0, add(100.0))
+    let vs = run(Vigil.default_config(names(3)), rows)
+    assert List.all(List.take(vs, 100), fn v ->
+      v.group_p == None && List.all(v.series, fn s -> s.kind == Vigil.WarmingUp))
+  end
+
+  test "a spike is High with a small p-value, and the next value is Normal" do
+    let rows = edit(present(VigilSim.correlated(2, 1500, 3, 0.3)), 1200, 0, add(8.0))
+    let vs = run(Vigil.default_config(names(3)), rows)
+    let s = series_at(vs, 1200, 0)
+    assert s.kind == Vigil.High
+    assert Option.unwrap_or(s.p_value, 1.0) <= 0.01
+    assert kind_at(vs, 1201, 0) == Vigil.Normal
+  end
+
+  test "a gap coasts, the group still scores, and the series recovers" do
+    let rows = edit_range(present(VigilSim.correlated(3, 1500, 4, 0.3)), 600, 800, 0, fn _ -> None)
+    let vs = run(Vigil.default_config(names(4)), rows)
+    assert List.all(List.range(600, 800), fn i -> kind_at(vs, i, 0) == Vigil.Gap)
+    assert List.all(List.range(600, 800), fn i ->
+      let v = unwrap(List.nth_opt(vs, i))
+      v.group_p != None)
+    assert count_flags(vs, 800, 850, 0) <= 2
+  end
+
+  test "non-finite input is a gap and does not move the state" do
+    let rows0 = edit(present(VigilSim.correlated(4, 1000, 3, 0.3)), 700, 0, fn _ -> Some(float_nan()))
+    let rows = edit(rows0, 701, 0, fn _ -> Some(float_infinity()))
+    let vs = run(Vigil.default_config(names(3)), rows)
+    assert kind_at(vs, 700, 0) == Vigil.Gap && kind_at(vs, 701, 0) == Vigil.Gap
+    let e700 = series_at(vs, 700, 0)
+    let e701 = series_at(vs, 701, 0)
+    let e702 = series_at(vs, 702, 0)
+    assert e700.expected == e701.expected && e702.expected == e701.expected
+  end
+
+  test "a stuck value is reported from its 30th repeat" do
+    let rows = edit_range(present(VigilSim.correlated(5, 1000, 3, 0.3)), 700, 730, 0, fn _ -> Some(0.25))
+    let vs = run(Vigil.default_config(names(3)), rows)
+    assert kind_at(vs, 728, 0) != Vigil.Stuck
+    assert kind_at(vs, 729, 0) == Vigil.Stuck
+  end
+
+  test "a sustained level shift is reported as Shift, then absorbed" do
+    let rows = edit_range(present(VigilSim.correlated(6, 1500, 3, 0.3)), 1000, 1500, 0, add(2.0))
+    let vs = run(Vigil.default_config(names(3)), rows)
+    assert List.any(List.range(1000, 1020), fn i -> kind_at(vs, i, 0) == Vigil.Shift)
+    assert count_flags(vs, 1070, 1120, 0) <= 3
+  end
+
+  test "a baseline makes a planned change normal" do
+    let noise = VigilSim.gaussians(7, 1200)
+    let rows = List.map(List.enumerate(noise), fn pair -> match pair do
+      (i, e) ->
+        let b = if i < 600 do 10.0 else 20.0 end
+        [Some(b + e), Some(b)]
+    end)
+    let specs = [{ name: "t", role: Vigil.Scored, baseline: Some("b"), seasons: [] },
+                 { name: "b", role: Vigil.Input, baseline: None, seasons: [] }]
+    let vs = run(Vigil.default_config(specs), rows)
+    let first = unwrap(List.nth_opt(vs, 0))
+    assert List.length(first.series) == 1
+    assert not List.any(List.range(600, 620), fn i -> kind_at(vs, i, 0) == Vigil.High)
+  end
+
+  test "a near-constant series gives finite scores" do
+    let rows = List.map(VigilSim.gaussians(8, 1500), fn e -> [Some(1.0e-9 * e), Some(e)])
+    let vs = run(Vigil.default_config(names(2)), rows)
+    assert List.all(List.drop(vs, 100), fn v -> List.all(v.series, fn s ->
+      not float_is_nan(s.z) && not float_is_infinite(s.z)))
+    assert int_to_float(count_flags(vs, 100, 1500, 0)) <= 0.02 * 1400.0
+  end
+
+  test "validate rejects an alpha the window cannot resolve" do
+    let c = Vigil.default_config(names(2))
+    assert Result.is_err(Vigil.validate({ c with alpha: 0.0005, window: 1000 }))
+    assert Result.is_ok(Vigil.validate({ c with alpha: 0.002, window: 1000 }))
+  end
+
+  test "validate rejects bad configurations" do
+    let c = Vigil.default_config(names(2))
+    assert Result.is_err(Vigil.validate({ c with series: [] }))
+    assert Result.is_err(Vigil.validate({ c with series: [spec("a"), spec("a")] }))
+    assert Result.is_err(Vigil.validate({ c with series: [{ name: "t", role: Vigil.Scored, baseline: Some("missing"), seasons: [] }] }))
+    assert Result.is_err(Vigil.validate({ c with alpha: 0.7 }))
+    assert Result.is_err(Vigil.validate({ c with window: 10 }))
+    assert Result.is_err(Vigil.validate({ c with level_rate: 1.5 }))
+  end
+
+  test "property: per-step false-alarm rate is calibrated on correlated noise" do
+    let rates = List.map(List.range(0, 10), fn seed ->
+      let vs = run(Vigil.default_config(names(8)), present(VigilSim.correlated(100 + seed, 3000, 8, 0.6)))
+      let later = List.drop(vs, 1100)
+      let series_flags = List.fold_left(later, 0, fn (a, v) ->
+        a + List.length(List.filter(v.series, fn s -> is_p_flag(s.kind))))
+      let group_flags = List.length(List.filter(later, fn v -> v.group_flag))
+      (int_to_float(series_flags) / int_to_float(8 * 1900), int_to_float(group_flags) / 1900.0))
+    let mean_series = List.fold_left(rates, 0.0, fn (a, r) -> match r do (x, _) -> a + x end) / 10.0
+    let mean_group = List.fold_left(rates, 0.0, fn (a, r) -> match r do (_, y) -> a + y end) / 10.0
+    assert mean_series >= 0.005 && mean_series <= 0.02
+    assert mean_group >= 0.005 && mean_group <= 0.02
+  end
+
+  test "property: a broken relationship is caught by the group, not by either series" do
+    let rows = List.map(List.enumerate(VigilSim.correlated(9, 3000, 2, 0.95)), fn pair -> match pair do
+      (i, r) -> match r do
+        Cons(a, Cons(b, Nil)) -> if i >= 2000 do [Some(a), Some(0.0 - a)] else [Some(a), Some(b)] end
+        _ -> [None, None]
+      end
+    end)
+    let vs = run(Vigil.default_config(names(2)), rows)
+    let window = List.take(List.drop(vs, 2000), 100)
+    assert List.length(List.filter(window, fn v -> v.group_flag)) >= 20
+    let own = fn col -> List.length(List.filter(window, fn v -> is_p_flag(kind_of(v, col))))
+    assert own(0) <= 3 && own(1) <= 3
+  end
+end

@@ -51,4 +51,13 @@ mod VigilLinalgTest do
     let s = VigilLinalg.select(m, [0, 2])
     assert s.n == 2 && all_near(entries(s), [1.0, 3.0, 7.0, 9.0], 0.0)
   end
+
+  test "ew_update_present only touches pairs where both values are present" do
+    let c = VigilLinalg.ew_update_present(matrix(2, [1.0, 0.5, 0.5, 1.0]), [Some(2.0), None], 0.5)
+    assert all_near(entries(c), [2.5, 0.5, 0.5, 1.0], 1.0e-15)
+  end
+
+  test "identity" do
+    assert all_near(entries(VigilLinalg.identity(2)), [1.0, 0.0, 0.0, 1.0], 0.0)
+  end
 end

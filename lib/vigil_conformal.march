@@ -9,24 +9,46 @@
 
 mod VigilConformal do
 
-  -- A ring buffer of the most recent `cap` scores.
-  type Window = {cap: Int, scores: NativeFloatArr, next: Int, count: Int}
+  -- A ring buffer of the most recent `cap` scores. With lag > 0, a pushed
+  -- score waits in a delay ring and enters the window only after `lag` later
+  -- pushes, so a run of unusual scores is judged against what came before it.
+  type Window = {
+    cap: Int, scores: NativeFloatArr, next: Int, count: Int,
+    lag: Int, delay: NativeFloatArr, dnext: Int, dcount: Int
+  }
 
-  -- The working threshold: `current` moves toward keeping the flag rate at `target`.
-  type Aci = {target: Float, current: Float, rate: Float, floor: Float}
+  -- The working threshold: `current` moves toward keeping the flag rate at
+  -- `target`, always within [floor, ceiling].
+  type Aci = {target: Float, current: Float, rate: Float, floor: Float, ceiling: Float}
 
-  doc "An empty window holding up to `cap` scores."
-  fn empty(cap: {Int | _ > 0}): Window do
-    { cap: cap, scores: NativeArray.make_float(cap, 0.0), next: 0, count: 0 }
+  doc "An empty window holding up to `cap` scores, admitting each score at once."
+  fn empty(cap: {Int | _ > 0}): Window do empty_lagged(cap, 0) end
+
+  doc "An empty window holding up to `cap` scores, admitting each score after `lag` later pushes."
+  fn empty_lagged(cap: {Int | _ > 0}, lag: {Int | _ >= 0}): Window do
+    { cap: cap, scores: NativeArray.make_float(cap, 0.0), next: 0, count: 0,
+      lag: lag, delay: NativeArray.make_float(Math.max_int(1, lag), 0.0), dnext: 0, dcount: 0 }
   end
 
-  doc "Add a score, dropping the oldest when full."
-  fn push(w: Window, score: Float): Window do
-    { cap: w.cap, scores: NativeArray.set_float(w.scores, w.next, score),
+  pfn admit(w: Window, score: Float): Window do
+    { w with scores: NativeArray.set_float(w.scores, w.next, score),
       next: int_mod(w.next + 1, w.cap), count: Math.min_int(w.count + 1, w.cap) }
   end
 
-  doc "The stored scores, in no particular order."
+  doc "Add a score (through the delay ring when lagged), dropping the oldest when full."
+  fn push(w: Window, score: Float): Window do
+    if w.lag == 0 do admit(w, score)
+    else if w.dcount < w.lag do
+      { w with delay: NativeArray.set_float(w.delay, w.dnext, score),
+        dnext: int_mod(w.dnext + 1, w.lag), dcount: w.dcount + 1 }
+    else
+      let oldest = NativeArray.get_float(w.delay, w.dnext)
+      let admitted = admit(w, oldest)
+      { admitted with delay: NativeArray.set_float(w.delay, w.dnext, score), dnext: int_mod(w.dnext + 1, w.lag) }
+    end end
+  end
+
+  doc "The scores in the window (not the delayed ones), in no particular order."
   fn values(w: Window): List(Float) do
     List.map(List.range(0, w.count), fn i -> NativeArray.get_float(w.scores, i))
   end
@@ -57,15 +79,21 @@ mod VigilConformal do
     end
   end
 
-  doc "A threshold starting at `target`, moving by `rate`, kept within [floor, 0.5]."
-  fn aci_new(target: Float, rate: Float, floor: Float): Aci do
-    { target: target, current: target, rate: rate, floor: floor }
+  doc """
+  A threshold starting at `target`, moving by `rate`, kept within
+  [floor, ceiling]. Keep `rate` small relative to `target` (Vigil uses
+  target / 20) and the bounds near it (Vigil uses target / 4 and 4 * target):
+  a sustained anomaly flags many steps in a row, and an unbounded threshold
+  would sink until it stopped flagging anything.
+  """
+  fn aci_new(target: Float, rate: Float, floor: Float, ceiling: Float): Aci do
+    { target: target, current: target, rate: rate, floor: floor, ceiling: ceiling }
   end
 
   doc "Update the threshold after a step that was (or was not) flagged."
   fn aci_step(a: Aci, flagged: Bool): Aci do
     let miss = if flagged do 1.0 else 0.0 end
     let next = a.current + a.rate * (a.target - miss)
-    { a with current: Math.max_float(a.floor, Math.min_float(0.5, next)) }
+    { a with current: Math.max_float(a.floor, Math.min_float(a.ceiling, next)) }
   end
 end
