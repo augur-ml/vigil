@@ -1,0 +1,79 @@
+mod VigilSmoothingTest do
+  import VigilSmoothing
+  import VigilHwFixture
+
+  pfn params(seasons: List(Int), robust: Bool, level_rate: Float, season_rate: Float): VigilSmoothing.Params do
+    { level_rate: level_rate, trend_rate: 0.0, season_rate: season_rate, seasons: seasons,
+      robust: robust, huber_k: 2.0, scale_rate: 0.1 }
+  end
+
+  -- Deterministic noise with mean ~0 and standard deviation ~1.
+  pfn noise(i: Int): Float do
+    let a = Math.sin(int_to_float(i) * 12.9898) * 43758.5453
+    let u = a - int_to_float(float_floor(a))
+    (u - 0.5) * 3.4641016151377544
+  end
+
+  pfn require(r: Result(a, String)): a do
+    match r do
+      Ok(v) -> v
+      Err(e) -> panic(e)
+    end
+  end
+
+  pfn replay(p: VigilSmoothing.Params, s: VigilSmoothing.State, ys: List(Float), want: List(Float)): Bool do
+    match (ys, want) do
+      (Cons(y, rest), Cons(w, more)) ->
+        float_abs(VigilSmoothing.forecast(p, s) - w) <= 1.0e-9 &&
+          replay(p, VigilSmoothing.update(p, s, y), rest, more)
+      (Nil, Nil) -> true
+      _ -> false
+    end
+  end
+
+  test "matches statsmodels with robustness off" do
+    let p = params([VigilHwFixture.period()], false, VigilHwFixture.level_rate(), VigilHwFixture.season_rate())
+    let s = { level: VigilHwFixture.init_level(), trend: 0.0,
+              seasonal: [NativeArray.from_list_float(VigilHwFixture.init_seasonal())],
+              scale: 1.0, t: 0 }
+    assert replay(p, s, VigilHwFixture.series(), VigilHwFixture.forecasts())
+  end
+
+  test "a spike moves the level by at most rate * k * scale" do
+    let p = params([], true, 0.1, 0.0)
+    let history = List.map(List.range(0, 200), fn i -> 50.0 + noise(i))
+    let s = require(VigilSmoothing.start(p, history))
+    let sigma = s.scale
+    let spiked = VigilSmoothing.update(p, s, VigilSmoothing.forecast(p, s) + 50.0 * sigma)
+    assert sigma > 0.5 && sigma < 2.0
+    assert spiked.level - s.level <= 0.1 * 2.0 * sigma + 1.0e-9
+  end
+
+  test "a constant series keeps a positive scale floor" do
+    let p = params([], true, 0.1, 0.0)
+    let s = require(VigilSmoothing.start(p, List.map(List.range(0, 200), fn _ -> 0.0)))
+    let s2 = List.fold_left(List.range(0, 200), s, fn (st, _) -> VigilSmoothing.update(p, st, 0.0))
+    assert VigilSmoothing.standardized(p, s2, 0.0) == 0.0
+    let z = VigilSmoothing.standardized(p, s2, 0.001)
+    assert not float_is_nan(z) && not float_is_infinite(z) && z > 0.0
+  end
+
+  test "coast advances time and keeps the seasonal phase" do
+    let p = params([4], true, 0.1, 0.1)
+    let history = List.map(List.range(0, 40), fn i -> int_to_float(int_mod(i, 4)) * 10.0 + noise(i) * 0.1)
+    let s = require(VigilSmoothing.start(p, history))
+    let c = VigilSmoothing.coast(p, VigilSmoothing.coast(p, VigilSmoothing.coast(p, s)))
+    assert c.t == s.t + 3
+    assert c.level == s.level
+    let phase = int_mod(s.t + 3, 4)
+    match c.seasonal do
+      Cons(arr, Nil) -> assert VigilSmoothing.forecast(p, c) == c.level + NativeArray.get_float(arr, phase)
+      _ -> assert false
+    end
+  end
+
+  test "start needs enough history" do
+    assert Result.is_err(VigilSmoothing.start(params([24], true, 0.1, 0.1), List.map(List.range(0, 30), fn _ -> 1.0)))
+    assert Result.is_err(VigilSmoothing.start(params([], true, 0.1, 0.1), [1.0, 2.0]))
+  end
+end

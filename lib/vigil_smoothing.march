@@ -1,0 +1,145 @@
+-- lib/vigil_smoothing.march — robust Holt-Winters forecasting for one series.
+--
+-- Additive level, optional trend, and any number of additive seasonal
+-- components. With `robust` on, each update clips the one-step error at
+-- `huber_k` scales and tracks the scale with a bounded (biweight) rule, so a
+-- single outlier cannot drag the state (Gelper, Fried and Croux 2010). With
+-- it off, the updates are exactly statsmodels' additive Holt-Winters, which
+-- the tests check.
+
+mod VigilSmoothing do
+
+  -- Fixed smoothing rates and options for one series.
+  type Params = {
+    level_rate: Float, trend_rate: Float, season_rate: Float, seasons: List(Int),
+    robust: Bool, huber_k: Float, scale_rate: Float
+  }
+
+  -- Level, trend, one array per season (indexed by t mod period), scale, and time.
+  type State = {level: Float, trend: Float, seasonal: List(NativeFloatArr), scale: Float, t: Int}
+
+  pfn biweight_norm(): Float do 2.52 end
+
+  pfn scale_floor(s: State): Float do 1.0e-6 * (1.0 + float_abs(s.level)) end
+
+  doc "The scale used to standardize errors: the tracked scale, never below a small floor."
+  fn sigma(s: State): Float do Math.max_float(s.scale, scale_floor(s)) end
+
+  doc "The sum of the seasonal terms for the current time step."
+  fn seasonal_sum(s: State): Float do
+    List.fold_left(s.seasonal, 0.0, fn (acc, arr) ->
+      acc + NativeArray.get_float(arr, int_mod(s.t, NativeArray.length_float(arr))))
+  end
+
+  doc "The one-step-ahead forecast for the current time step."
+  fn forecast(_p: Params, s: State): Float do s.level + s.trend + seasonal_sum(s) end
+
+  doc "(y - forecast) / sigma."
+  fn standardized(p: Params, s: State, y: Float): Float do (y - forecast(p, s)) / sigma(s) end
+
+  pfn clamp(x: Float, k: Float): Float do
+    if x > k do k else if x < 0.0 - k do 0.0 - k else x end end
+  end
+
+  pfn rho(x: Float, k: Float): Float do
+    if float_abs(x) <= k do
+      let u = 1.0 - (x / k) * (x / k)
+      biweight_norm() * (1.0 - u * u * u)
+    else
+      biweight_norm()
+    end
+  end
+
+  pfn update_seasons(p: Params, s: State, cleaned: Float, previous: Float, total: Float): List(NativeFloatArr) do
+    List.map(s.seasonal, fn arr ->
+      let i = int_mod(s.t, NativeArray.length_float(arr))
+      let old = NativeArray.get_float(arr, i)
+      let other = total - old
+      NativeArray.set_float(arr, i, p.season_rate * (cleaned - previous - other) + (1.0 - p.season_rate) * old))
+  end
+
+  doc "Advance one step with the observation y."
+  fn update(p: Params, s: State, y: Float): State do
+    let predicted = forecast(p, s)
+    let e = y - predicted
+    let sd = sigma(s)
+    let x = e / sd
+    let cleaned = if p.robust do predicted + clamp(x, p.huber_k) * sd else y end
+    let scale = if p.robust do
+      Math.sqrt(p.scale_rate * rho(x, p.huber_k) * sd * sd + (1.0 - p.scale_rate) * sd * sd)
+    else
+      (1.0 - p.scale_rate) * s.scale + p.scale_rate * float_abs(e)
+    end
+    let total = seasonal_sum(s)
+    let previous = s.level + s.trend
+    let level = p.level_rate * (cleaned - total) + (1.0 - p.level_rate) * previous
+    let trend = p.trend_rate * (level - s.level) + (1.0 - p.trend_rate) * s.trend
+    let seasonal = update_seasons(p, s, cleaned, previous, total)
+    { level: level, trend: trend, seasonal: seasonal, scale: scale, t: s.t + 1 }
+  end
+
+  doc "Advance one step without an observation (a missing value)."
+  fn coast(_p: Params, s: State): State do
+    { s with level: s.level + s.trend, t: s.t + 1 }
+  end
+
+  pfn take_float(xs: List(Float), n: Int): List(Float) do List.take(xs, n) end
+
+  pfn mean(xs: List(Float)): Float do
+    List.fold_left(xs, 0.0, fn (a, x) -> a + x) / int_to_float(Math.max_int(1, List.length(xs)))
+  end
+
+  -- Average deviation of `residuals` at each phase of `period`, centred on zero.
+  pfn phase_means(residuals: List(Float), period: Int): NativeFloatArr do
+    let sums = List.fold_left(List.enumerate(residuals), (NativeArray.make_float(period, 0.0), NativeArray.make_float(period, 0.0)), fn (acc, pair) ->
+      match (acc, pair) do
+        ((s, c), (i, r)) ->
+          let k = int_mod(i, period)
+          (NativeArray.set_float(s, k, NativeArray.get_float(s, k) + r), NativeArray.set_float(c, k, NativeArray.get_float(c, k) + 1.0))
+      end)
+    match sums do
+      (s, c) ->
+        let raw = List.map(List.range(0, period), fn k -> NativeArray.get_float(s, k) / Math.max_float(1.0, NativeArray.get_float(c, k)))
+        let centre = mean(raw)
+        NativeArray.from_list_float(List.map(raw, fn v -> v - centre))
+    end
+  end
+
+  pfn residuals_after(residuals: List(Float), arr: NativeFloatArr): List(Float) do
+    let period = NativeArray.length_float(arr)
+    List.map(List.enumerate(residuals), fn pair -> match pair do
+      (i, r) -> r - NativeArray.get_float(arr, int_mod(i, period))
+    end)
+  end
+
+  doc """
+  A state fitted to `history` and current at its end (t = length of history).
+  It sets level and seasonal terms from the history, then runs `update` over
+  every value. Needs at least twice the longest season, or 10 values with no
+  season.
+  """
+  fn start(p: Params, history: List(Float)): Result(State, String) do
+    let longest = List.fold_left(p.seasons, 0, fn (a, m) -> Math.max_int(a, m))
+    let needed = if longest == 0 do 10 else 2 * longest end
+    if List.length(history) < needed do
+      Err("vigil: need at least " ++ int_to_string(needed) ++ " values to start, got " ++ int_to_string(List.length(history)))
+    else if List.any(p.seasons, fn m -> m < 1) do
+      Err("vigil: season lengths must be positive")
+    else
+      let level = mean(take_float(history, Math.max_int(longest, 10)))
+      let centred = List.map(history, fn y -> y - level)
+      let built = List.fold_left(p.seasons, (Nil, centred), fn (acc, m) -> match acc do
+        (arrs, res) ->
+          let arr = phase_means(res, m)
+          (Cons(arr, arrs), residuals_after(res, arr))
+      end)
+      match built do
+        (arrs, res) ->
+          let deviations = List.map(res, fn r -> float_abs(r - Stats.median(res)))
+          let initial = { level: level, trend: 0.0, seasonal: List.reverse(arrs),
+                          scale: 1.4826 * Stats.median(deviations), t: 0 }
+          Ok(List.fold_left(history, initial, fn (st, y) -> update(p, st, y)))
+      end
+    end end
+  end
+end
