@@ -1,0 +1,59 @@
+-- Replays a fixed simulated group and reports three numbers through the C
+-- bridge: flagged series-steps, group flags, and the sum of all p-values in
+-- thousandths. Interpreted, compiled native and wasm32 must agree exactly.
+mod WasmSmoke do
+  needs Ffi
+  needs IO.Foreign
+
+  extern "bridge" : Cap(Ffi) do
+    fn report(x : Int) : Unit = "wasm_smoke_report"
+  end
+
+  -- State stays below 2^30: on wasm32 an Int held in a tuple or list is a
+  -- tagged pointer-width value, so only about 31 bits survive there.
+  pfn lcg(x: Int): Int do int_mod(69069 * x + 1, 1073741824) end
+
+  pfn uniforms(seed: Int, n: Int): List(Float) do
+    let (_, out) = List.fold_left(List.range(0, n), (seed, Nil), fn (acc, _) -> match acc do
+      (x, xs) ->
+        let x2 = lcg(x)
+        (x2, Cons((int_to_float(x2) + 1.0) / 1073741826.0, xs))
+    end)
+    List.reverse(out)
+  end
+
+  pfn gauss(us: List(Float), acc: List(Float)): List(Float) do
+    match us do
+      Cons(u1, Cons(u2, rest)) ->
+        let r = Math.sqrt(0.0 - 2.0 * Math.log(u1))
+        gauss(rest, Cons(r * Math.cos(2.0 * Math.pi() * u2), acc))
+      _ -> List.reverse(acc)
+    end
+  end
+
+  pfn rows(xs: List(Float), acc: List(List(Option(Float)))): List(List(Option(Float))) do
+    match xs do
+      Cons(f, Cons(a, Cons(b, Cons(c, Cons(d, rest))))) ->
+        let mix = fn e -> Some(0.7 * f + 0.7 * e)
+        rows(rest, Cons([mix(a), mix(b), mix(c), mix(d)], acc))
+      _ -> List.reverse(acc)
+    end
+  end
+
+  fn main(): Unit needs IO.Foreign do
+    let specs = List.map(["a", "b", "c", "d"], fn n -> { name: n, role: Vigil.Scored, baseline: None, seasons: [] })
+    let data = rows(gauss(uniforms(11, 15000), Nil), Nil)
+    match Vigil.replay(Vigil.default_config(specs), data) do
+      Ok(vs) ->
+        let flagged = List.fold_left(vs, 0, fn (a, v) ->
+          a + List.length(List.filter(v.series, fn s -> s.kind == Vigil.High || s.kind == Vigil.Low)))
+        let groups = List.length(List.filter(vs, fn v -> v.group_flag))
+        let psum = List.fold_left(vs, 0.0, fn (a, v) ->
+          List.fold_left(v.series, a, fn (b, s) -> b + Option.unwrap_or(s.p_value, 0.0)))
+        report(flagged)
+        report(groups)
+        report(float_to_int(psum * 1000.0))
+      Err(_) -> report(0 - 1)
+    end
+  end
+end

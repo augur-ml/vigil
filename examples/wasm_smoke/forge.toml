@@ -1,0 +1,11 @@
+[package]
+name = "wasm_smoke"
+version = "0.1.0"
+type = "app"
+
+[deps]
+vigil = { path = "../.." }
+
+[ffi]
+sources = ["bridge.c"]
+link = ["-DMARCH_WASM_HOST_MATH"]
