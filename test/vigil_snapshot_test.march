@@ -66,12 +66,41 @@ mod VigilSnapshotTest do
     let snap = VigilSnapshot.snapshot(d)
     let bumped = match snap do
       Json.Object(fields) -> Json.Object(List.map(fields, fn f -> match f do
-        ("version", _) -> ("version", Json.Number(2.0))
+        ("version", _) -> ("version", Json.Number(3.0))
         other -> other
       end))
       other -> other
     end
     assert Result.is_err(VigilSnapshot.restore(config(), bumped))
+  end
+
+  -- Window objects also have a "cap" (their capacity), so only series states are stripped.
+  pfn as_version_1(snap: JsonValue): JsonValue do
+    match snap do
+      Json.Object(fields) -> Json.Object(List.map(fields, fn f -> match f do
+        ("version", _) -> ("version", Json.Number(1.0))
+        ("state", Json.Object(state)) -> ("state", Json.Object(List.map(state, fn g -> match g do
+          ("series", Json.Array(xs)) -> ("series", Json.Array(List.map(xs, fn st -> match st do
+            Json.Object(sf) -> Json.Object(List.filter(sf, fn h -> match h do
+              ("cap", _) -> false
+              _ -> true
+            end))
+            other -> other
+          end)))
+          other -> other
+        end)))
+        other -> other
+      end))
+      other -> other
+    end
+  end
+
+  test "a version 1 snapshot (no score cap) still restores" do
+    let (d, _) = feed(require(Vigil.new(config())), rows(23, 1500))
+    let old = as_version_1(VigilSnapshot.snapshot(d))
+    let restored = require(VigilSnapshot.restore(config(), old))
+    let (_, vs) = feed(restored, rows(24, 200))
+    assert List.length(vs) == 200
   end
 
   test "I3: restoring under a different alpha uses the new alpha" do
