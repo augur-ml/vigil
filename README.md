@@ -12,6 +12,12 @@ interval. For the group as a whole, it says whether the series still move
 together the way they usually do, which catches problems no single series
 shows.
 
+**In practice:** [grid-watch](https://github.com/augur-ml/grid-watch) runs Vigil
+on two years of hourly US grid demand and audits what it flags. Its
+[findings page](https://augur-ml.github.io/grid-watch/) shows the reporting
+errors left in EIA's published data, and how Vigil compares with simpler
+detectors on real errors, not just planted ones.
+
 ## Install
 
 ```toml
