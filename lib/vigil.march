@@ -88,7 +88,7 @@ mod Vigil do
     { series: series, alpha: 0.01, window: 1000, lag: 120, aci_rate: 0.0005, warmup: Math.max_int(100, 2 * season),
       level_rate: 0.1, trend_rate: 0.0, season_rate: 0.1, huber_k: 2.0, scale_rate: 0.1,
       cov_rate: 0.01, shrinkage: 0.1, cusum_k: 0.5, cusum_h: 5.0, stuck_steps: 30, max_skip: 30,
-      score_cap: 5.0 }
+      score_cap: 0.0 }
   end
 
   pfn scored(c: Config): List(SeriesSpec) do List.filter(c.series, fn s -> s.role == Scored) end

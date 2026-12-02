@@ -93,13 +93,23 @@ before it joins the window. An anomaly is therefore judged against what came
 before it and cannot raise the bar for itself until it has lasted `lag`
 steps; after that it is treated as the new normal.
 
-A series' score enters its window capped at `score_cap` times the window's
-90th percentile (5 by default; 0 turns it off). Without the cap, an anomaly
-that lasts many steps fills the top of the window with its own scores, and
-for the next `window` steps a later anomaly must beat all of them to be
-flagged. The cap is set from the 90th percentile, which a few extreme scores
-do not move, so it cannot ratchet down; Gaussian errors almost never reach it,
-so calibration on normal data is unchanged.
+With `score_cap` set (it is off by default), a series' score enters its
+window capped at `score_cap` times the window's 90th percentile. Without the
+cap, an anomaly that lasts many steps fills the top of the window with its own
+scores, and for the next `window` steps a later anomaly must beat all of them
+to be flagged. The cap is set from the 90th percentile, which a few extreme
+scores do not move, so it cannot ratchet down.
+
+Turn it on when anomalies are frequent and each one matters, as in
+data-quality monitoring; leave it off when errors are heavy-tailed and you
+rank anomalies rather than act on each. On 1,078 reporting errors planted in
+two years of hourly grid demand, `alpha = 0.001`, the share caught was 60%
+with no cap, 63% at 20, 67% at 10 and 73% at 5, at about the same false-alarm
+rate. On a year of NYC subway running times (heavy-tailed real delays), a cap
+of 5 made the daily top-ranked incidents match disruption alerts less well
+(34% near one against 40%), because many more steps tied at the smallest
+p-value. Gaussian errors never reach a cap of 5; Student-t(3) errors raised
+the flag rate at `alpha = 0.001` by about a quarter at 5 and not at all at 10.
 
 ## Defaults
 
@@ -117,7 +127,7 @@ so calibration on normal data is unchanged.
 | `shrinkage` | 0.1 | covariance shrinkage toward the diagonal |
 | `cusum_k`, `cusum_h` | 0.5, 5.0 | CUSUM allowance and threshold, in scales |
 | `stuck_steps` | 30 | repeats before `Stuck` |
-| `score_cap` | 5.0 | scores join a window capped at this many times its 90th percentile; 0 = no cap |
+| `score_cap` | 0 (off) | scores join a window capped at this many times its 90th percentile |
 | `max_skip` | 30 | flagged steps before the forecast learns the new values anyway |
 
 `alpha` must be at least `1 / (window + 1)`, the smallest p-value the window
@@ -128,11 +138,9 @@ can produce; `Vigil.validate` rejects smaller values.
 - **Calibrated per step, not per incident.** With many series, a 1% rate
   per series per step still adds up; tune `alpha` against the number of
   false incidents you can accept, using `VigilIncidents.merge`.
-- **Heavy tails raise the rate a little.** With the score cap, an error beyond
-  `score_cap` times the 90th percentile is always flagged. For Gaussian
-  errors that never happens; for Student-t errors with 3 degrees of freedom
-  it raised the flag rate at `alpha = 0.001` by about a quarter (none at
-  `alpha = 0.01`). Raise `score_cap`, or set 0, if that matters.
+- **A score cap trades calibration for recall.** With `score_cap` on, an
+  error beyond the cap is always flagged, so heavy-tailed errors flag more
+  often than `alpha` (see How it works).
 - **Drift is tracked, not guaranteed.** Conformal calibration assumes recent
   errors look like current ones; adaptive inference corrects slow drift.
 - **Groups up to about 50 series.** The group stage factors a k×k matrix
