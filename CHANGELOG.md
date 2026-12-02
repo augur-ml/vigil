@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 — unreleased
+## 0.2.0 — 2026-12-02
 
 - **`Stuck` is judged on the reported value.** It compared value - baseline,
   so a frozen feed scored against a moving baseline never repeated and was
