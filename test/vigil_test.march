@@ -134,6 +134,35 @@ mod VigilTest do
     assert kind_at(vs, 729, 0) == Vigil.Stuck
   end
 
+  test "a frozen value is Stuck even when its baseline keeps moving" do
+    let noise = VigilSim.gaussians(41, 1200)
+    let base = VigilSim.gaussians(42, 1200)
+    let rows = List.map(List.zip(List.enumerate(noise), base), fn pair -> match pair do
+      ((i, e), b) ->
+        let bl = 50.0 + 5.0 * b
+        [if i >= 900 && i < 940 do Some(50.0) else Some(bl + e) end, Some(bl)]
+    end)
+    let specs = [{ name: "t", role: Vigil.Scored, baseline: Some("b"), seasons: [] },
+                 { name: "b", role: Vigil.Input, baseline: None, seasons: [] }]
+    let vs = run(Vigil.default_config(specs), rows)
+    assert kind_at(vs, 928, 0) != Vigil.Stuck
+    assert kind_at(vs, 929, 0) == Vigil.Stuck
+  end
+
+  -- A 72-step anomaly, then a smaller spike while the anomaly's scores sit in
+  -- the calibration window: with the score cap the spike is still flagged;
+  -- without it the anomaly's 72 large scores hide it.
+  pfn masked_spike(cap: Float): Vigil.Kind do
+    let rows = edit(edit_range(present(VigilSim.correlated(43, 2200, 1, 0.0)), 1200, 1272, 0, add(25.0)), 1800, 0, add(12.0))
+    let vs = run({ Vigil.default_config(names(1)) with score_cap: cap }, rows)
+    kind_at(vs, 1800, 0)
+  end
+
+  test "a long anomaly does not hide the next one (score cap)" do
+    assert masked_spike(5.0) == Vigil.High
+    assert masked_spike(0.0) != Vigil.High
+  end
+
   test "a sustained level shift is reported as Shift, then absorbed" do
     let rows = edit_range(present(VigilSim.correlated(6, 1500, 3, 0.3)), 1000, 1500, 0, add(2.0))
     let vs = run(Vigil.default_config(names(3)), rows)
@@ -178,6 +207,8 @@ mod VigilTest do
     assert Result.is_err(Vigil.validate({ c with alpha: 0.7 }))
     assert Result.is_err(Vigil.validate({ c with window: 10 }))
     assert Result.is_err(Vigil.validate({ c with level_rate: 1.5 }))
+    assert Result.is_err(Vigil.validate({ c with score_cap: 0.5 }))
+    assert Result.is_ok(Vigil.validate({ c with score_cap: 0.0 }))
   end
 
   test "property: per-step false-alarm rate is calibrated on correlated noise" do

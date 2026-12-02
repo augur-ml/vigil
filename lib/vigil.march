@@ -27,7 +27,8 @@ mod Vigil do
   type Config = {
     series: List(SeriesSpec), alpha: Float, window: Int, lag: Int, aci_rate: Float, warmup: Int,
     level_rate: Float, trend_rate: Float, season_rate: Float, huber_k: Float, scale_rate: Float,
-    cov_rate: Float, shrinkage: Float, cusum_k: Float, cusum_h: Float, stuck_steps: Int, max_skip: Int
+    cov_rate: Float, shrinkage: Float, cusum_k: Float, cusum_h: Float, stuck_steps: Int, max_skip: Int,
+    score_cap: Float
   }
 
   -- What a scored series did at one step.
@@ -51,7 +52,7 @@ mod Vigil do
   type SeriesState = {
     smooth: Option(VigilSmoothing.State), pending: List((Float, Bool)), cusum: VigilCusum.Cusum,
     window: VigilConformal.Window, shift_window: VigilConformal.Window, aci: VigilConformal.Aci, q: Float,
-    last: Option(Float), same: Int, skip: Int
+    cap: Float, last: Option(Float), same: Int, skip: Int
   }
 
   -- The whole detector. Pure data: pass it back into `observe`.
@@ -75,7 +76,7 @@ mod Vigil do
   end
 
   doc "The library version."
-  fn version(): String do "0.1.1" end
+  fn version(): String do "0.2.0" end
 
   -- ── Configuration ─────────────────────────────────────────────────────────
 
@@ -86,7 +87,8 @@ mod Vigil do
     let season = List.fold_left(series, 0, fn (a, s) -> Math.max_int(a, longest(s.seasons)))
     { series: series, alpha: 0.01, window: 1000, lag: 120, aci_rate: 0.0005, warmup: Math.max_int(100, 2 * season),
       level_rate: 0.1, trend_rate: 0.0, season_rate: 0.1, huber_k: 2.0, scale_rate: 0.1,
-      cov_rate: 0.01, shrinkage: 0.1, cusum_k: 0.5, cusum_h: 5.0, stuck_steps: 30, max_skip: 30 }
+      cov_rate: 0.01, shrinkage: 0.1, cusum_k: 0.5, cusum_h: 5.0, stuck_steps: 30, max_skip: 30,
+      score_cap: 5.0 }
   end
 
   pfn scored(c: Config): List(SeriesSpec) do List.filter(c.series, fn s -> s.role == Scored) end
@@ -128,7 +130,8 @@ mod Vigil do
       Err("vigil: rates and shrinkage must be in [0, 1]")
     else if c.warmup < 1 || c.stuck_steps < 2 || c.max_skip < 1 || c.huber_k <= 0.0 || c.cusum_h <= 0.0 do
       Err("vigil: warmup, stuck_steps, max_skip, huber_k and cusum_h must be positive")
-    else Ok(c) end end end end end end end end end end end
+    else if c.score_cap != 0.0 && c.score_cap < 1.0 do Err("vigil: score_cap must be 0 (off) or at least 1")
+    else Ok(c) end end end end end end end end end end end end
   end
 
   pfn params(c: Config, s: SeriesSpec): VigilSmoothing.Params do
@@ -162,7 +165,7 @@ mod Vigil do
     { smooth: None, pending: Nil, cusum: VigilCusum.cusum_new(),
       window: new_window(c), shift_window: new_window(c),
       aci: aci_for(c),
-      q: float_infinity(), last: None, same: 0, skip: 0 }
+      q: float_infinity(), cap: float_infinity(), last: None, same: 0, skip: 0 }
   end
 
   doc "A detector with no history, or Err if the configuration is not usable."
@@ -200,6 +203,9 @@ mod Vigil do
   pfn scores_needed(c: Config): Int do Math.max_int(1, float_ceil(1.0 / c.alpha) - 1) end
 
   pfn ready(c: Config, w: VigilConformal.Window): Bool do w.count >= scores_needed(c) end
+
+  -- Scores a window needs before its 90th percentile sets the score cap.
+  pfn cap_sample(): Int do 100 end
 
   -- One series' step: new state, verdict, its z for the group score, its z
   -- for the covariance update (only while ready and Normal), and whether it
@@ -246,7 +252,9 @@ mod Vigil do
     let is_ready = ready(c, st.window)
     let pval = VigilConformal.p_value(st.window, float_abs(z))
     let pflag = is_ready && pval <= st.aci.current
-    let same = if st.last == Some(x) do st.same + 1 else 1 end
+    -- Stuck is about the reported value, not value - baseline: a frozen feed
+    -- against a moving baseline never repeats its difference.
+    let same = if Option.is_some(raw) && st.last == raw do st.same + 1 else 1 end
     let stuck = same >= c.stuck_steps
     let zc = clamp(z, c.huber_k)
     -- The CUSUM statistic before any reset, calibrated like the errors so
@@ -278,7 +286,10 @@ mod Vigil do
     -- p-values stay calibrated. The windows are lagged, so an anomaly is judged
     -- against scores from before it began and cannot raise the bar for itself
     -- until it has lasted `lag` steps.
-    let window = if stuck do st.window else VigilConformal.push(st.window, float_abs(z)) end
+    let cap = if c.score_cap > 0.0 && st.window.count >= cap_sample() && (int_mod(step, 50) == 0 || float_is_infinite(st.cap)) do
+      c.score_cap * VigilConformal.quantile(st.window, 0.9)
+    else st.cap end
+    let window = if stuck do st.window else VigilConformal.push(st.window, Math.min_float(float_abs(z), cap)) end
     let shift_window = if stuck do st.shift_window else VigilConformal.push(st.shift_window, stat) end
     let aci = if is_ready do VigilConformal.aci_step(st.aci, pflag || shift) else st.aci end
     let q = if (int_mod(step, 50) == 0 || float_is_infinite(st.q)) && window.count > 0 do
@@ -289,7 +300,7 @@ mod Vigil do
                     upper: expected + st.q * sd, z: z, p_value: if is_ready do Some(pval) else None end,
                     contribution: 0.0, kind: kind }
     let next = { st with smooth: Some(smooth), cusum: cusum, window: window, shift_window: shift_window,
-                 aci: aci, q: q, last: Some(x), same: same, skip: skip }
+                 aci: aci, q: q, cap: cap, last: raw, same: same, skip: skip }
     let z_group = if is_ready && not stuck do Some(z) else None end
     let z_cov = if kind == Kind.Normal do Some(z) else None end
     Step(next, verdict, z_group, z_cov, kind == High || kind == Low || kind == Shift || kind == Stuck)

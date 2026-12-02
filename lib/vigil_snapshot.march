@@ -11,7 +11,7 @@
 mod VigilSnapshot do
 
   pfn format_name(): String do "vigil-snapshot" end
-  pfn format_version(): Int do 1 end
+  pfn format_version(): Int do 2 end
 
   doc "The configuration fingerprint a snapshot is checked against."
   fn fingerprint(c: Vigil.Config): String do
@@ -55,7 +55,7 @@ mod VigilSnapshot do
       end))),
       ("shift_window", window_json(st.shift_window)),
       ("cusum", Json.Object([("up", flt(st.cusum.up)), ("down", flt(st.cusum.down))])),
-      ("window", window_json(st.window)), ("aci", aci_json(st.aci)), ("q", flt(st.q)),
+      ("window", window_json(st.window)), ("aci", aci_json(st.aci)), ("q", flt(st.q)), ("cap", flt(st.cap)),
       ("last", match st.last do
         Some(x) -> flt(x)
         None -> Json.Null
@@ -183,6 +183,8 @@ mod VigilSnapshot do
     let? aci_json = field(j, "aci")
     let? aci = aci_of(aci_json)
     let? q = float_of(j, "q")
+    -- Version 1 snapshots have no score cap: it is recomputed at the next step.
+    let cap = Result.unwrap_or(float_of(j, "cap"), float_infinity())
     let? last_json = field(j, "last")
     let? last = match last_json do
       Json.Null -> Ok(None)
@@ -192,7 +194,7 @@ mod VigilSnapshot do
     let? skip = int_of(j, "skip")
     Ok({ smooth: smooth, pending: pending, cusum: { up: up, down: down }, window: window,
          shift_window: shift_window, aci: aci,
-         q: q, last: last, same: same, skip: skip })
+         q: q, cap: cap, last: last, same: same, skip: skip })
   end
 
   pfn is_str(j: JsonValue, want: String): Bool do
@@ -207,7 +209,7 @@ mod VigilSnapshot do
     let? version = int_of(j, "version")
     let? fp = field(j, "fingerprint")
     if not is_str(format, format_name()) do Err("vigil snapshot: not a vigil snapshot")
-    else if version != format_version() do Err("vigil snapshot: unsupported version " ++ int_to_string(version))
+    else if version != format_version() && version != 1 do Err("vigil snapshot: unsupported version " ++ int_to_string(version))
     else if not is_str(fp, fingerprint(c)) do
       Err("vigil snapshot: taken under a different configuration (series, roles, baselines, seasons, window or lag differ)")
     else Ok(()) end end end
