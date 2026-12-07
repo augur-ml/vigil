@@ -1,7 +1,7 @@
 [package]
 name = "vigil"
 version = "0.2.0"
-march = ">= 0.8.0"
+march = ">= 0.9.0"
 license = "MIT"
 type = "lib"
 entrypoint = "lib/vigil.march"

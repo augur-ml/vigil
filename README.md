@@ -25,7 +25,7 @@ detectors on real errors, not just planted ones.
 vigil = { registry = "forge", version = "0.2.0" }
 ```
 
-Requires March 0.8.0 or later. Browser builds need a March with
+Requires March 0.9.0 or later. Browser builds need a March with
 march-language/march#1372 (WebAssembly runtime support for native arrays and
 Float boxes).
 
